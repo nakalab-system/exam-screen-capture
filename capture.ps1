@@ -1,10 +1,82 @@
-﻿$ErrorActionPreference = 'Stop'
+﻿param(
+    # 診断用：起動に必要な部品が使えるかだけ確認して終了する（start.ps1 が失敗時に使う）
+    [switch]$SelfTest
+)
+$ErrorActionPreference = 'Stop'
+
+# =========================================================
+# 画面キャプチャ本体（start.ps1 から非表示で起動される）
+#   版: 2026.12.02
+#   ・バーの文字色は緑（旧版は水色）
+#   ・バーに回答用フォルダの場所を表示し，フォルダが消えたら赤で警告
+#   ・C# の部品（Add-Type）が使えない PC では，TA の承認後に簡易モードで撮影する
+# =========================================================
+$script:CaptureVersion = '2026.12.02'
+
+function Get-NowText {
+    param([string]$Format)
+    # 和暦などの設定に左右されないよう，常に西暦（InvariantCulture）で整形する
+    try {
+        return (Get-Date).ToString(
+            $Format,
+            [System.Globalization.CultureInfo]::InvariantCulture
+        )
+    } catch {
+        return (Get-Date -Format $Format)
+    }
+}
+
+$script:saveDir = ''
+$script:statusFile = ''
+
+function Write-Status {
+    param([string[]]$Lines)
+    if (-not $script:statusFile) { return }
+    $tempStatus = "$($script:statusFile).$PID.tmp"
+    try {
+        $all = @("TIME=$(Get-NowText 'yyyy-MM-dd HH:mm:ss')", "VERSION=$script:CaptureVersion", "PID=$PID") +
+            @($Lines -replace '[\r\n]+', ' ')
+        if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+            Set-Content -LiteralPath $script:statusFile -Value $all -Encoding UTF8
+            return
+        }
+
+        Set-Content -LiteralPath $tempStatus -Value $all -Encoding UTF8
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                if ([IO.File]::Exists($script:statusFile)) {
+                    [IO.File]::Replace($tempStatus, $script:statusFile, [NullString]::Value)
+                } else {
+                    [IO.File]::Move($tempStatus, $script:statusFile)
+                }
+                break
+            } catch [IO.IOException] {
+                if ($attempt -eq 3) { throw }
+                Start-Sleep -Milliseconds 50
+            }
+        }
+    } catch {
+        try {
+            "[$(Get-NowText 'HH:mm:ss')] 状態ファイル更新失敗: $_" |
+                Out-File -LiteralPath (Join-Path $env:TEMP 'capture_debug.log') -Append -Encoding UTF8
+        } catch {}
+    } finally {
+        Remove-Item -LiteralPath $tempStatus -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ---------------------------------------------------------
+# Win32 部品（DPI対応・クリック透過）．使えなくても続行する
+# ---------------------------------------------------------
+$script:hasWin32 = $false
+$script:win32Error = ''
 
 $win32 = @"
 using System;
 using System.Runtime.InteropServices;
 public class DpiAware {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+    [DllImport("user32.dll")] public static extern bool IsProcessDPIAware();
 }
 public class Win32 {
     public const int WS_EX_LAYERED = 0x80000;
@@ -18,13 +90,54 @@ public class Win32 {
     public const int LWA_ALPHA = 0x2;
 }
 "@
-Add-Type -TypeDefinition $win32
-[DpiAware]::SetProcessDPIAware()
+
+function Initialize-Win32 {
+    try {
+        if (-not ('Win32' -as [type])) {
+            Add-Type -TypeDefinition $win32
+        }
+        if (-not [DpiAware]::SetProcessDPIAware() -and -not [DpiAware]::IsProcessDPIAware()) {
+            throw 'ディスプレイの DPI 対応を有効にできませんでした．'
+        }
+        $script:hasWin32 = $true
+    } catch {
+        $script:hasWin32 = $false
+        $script:win32Error = $_.Exception.Message
+    }
+}
+
+# ---------------------------------------------------------
+# 診断モード
+# ---------------------------------------------------------
+if ($SelfTest) {
+    Write-Output "LanguageMode=$($ExecutionContext.SessionState.LanguageMode)"
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 1 }
+    Initialize-Win32
+    if ($script:hasWin32) {
+        Write-Output 'Win32=OK'
+    } else {
+        Write-Output "Win32=NG: $script:win32Error"
+    }
+    try {
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        Write-Output 'Forms=OK'
+    } catch {
+        Write-Output "Forms=NG: $($_.Exception.Message)"
+    }
+    try {
+        $bmpT = New-Object System.Drawing.Bitmap(16, 16)
+        $gT = [System.Drawing.Graphics]::FromImage($bmpT)
+        $gT.CopyFromScreen(0, 0, 0, 0, (New-Object System.Drawing.Size(16, 16)))
+        $gT.Dispose(); $bmpT.Dispose()
+        Write-Output 'ScreenCopy=OK'
+    } catch {
+        Write-Output "ScreenCopy=NG: $($_.Exception.Message)"
+    }
+    exit 0
+}
 
 try {
-    Add-Type -AssemblyName System.Windows.Forms
-    Add-Type -AssemblyName System.Drawing
-
     $KEY_FILENAME = "TA_unlock.key"
     $PFX_FILENAME = "ta_unlock.pfx"
     $ALLOWED_CERT_THUMBPRINT = "78B8D5AB594E14DEA918FB22BC126953D26407AC"
@@ -80,17 +193,81 @@ try {
                 if (-not (Test-Path $keyPath)) { continue }
                 if (-not (Test-Path $pfxPath)) { continue }
 
+                $cert = $null
                 try {
-                    $flags = [System.Security.Cryptography.X509Certificates.X509KeyStorageFlags]::Exportable
-                    $cert  = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $Pin, $flags)
-                    $tp    = Normalize-Thumbprint $cert.Thumbprint
-                    if ($tp -eq $target) { return $true }
+                    $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfxPath, $Pin)
+                    $tp = Normalize-Thumbprint $cert.Thumbprint
+                    if ($cert.HasPrivateKey -and $tp -eq $target) { return $true }
                 } catch {
                     continue
+                } finally {
+                    if ($cert) { $cert.Dispose() }
                 }
             }
         } catch {}
         return $false
+    }
+
+    function Request-LimitedModeApproval {
+        $approvalForm = New-Object System.Windows.Forms.Form
+        try {
+            $approvalForm.Text = 'キャプチャの簡易モード（TA の承認が必要）'
+            $approvalForm.ClientSize = New-Object System.Drawing.Size(590, 190)
+            $approvalForm.StartPosition = 'CenterScreen'
+            $approvalForm.FormBorderStyle = 'FixedDialog'
+            $approvalForm.MaximizeBox = $false
+            $approvalForm.MinimizeBox = $false
+            $approvalForm.TopMost = $true
+
+            $message = New-Object System.Windows.Forms.Label
+            $message.Location = New-Object System.Drawing.Point(18, 18)
+            $message.Size = New-Object System.Drawing.Size(554, 72)
+            $message.Text = "撮影用バーの一部の機能が使えません．手を挙げて TA を呼んでください．`r`n" +
+                "TA は PC がオフラインであることを確認してから，TA 用 USB を挿し，PIN を入力してください．`r`n" +
+                '承認後は，撮影した画像に画面全体が写っていることを確認してください．'
+            $approvalForm.Controls.Add($message)
+
+            $pinBox = New-Object System.Windows.Forms.TextBox
+            $pinBox.Location = New-Object System.Drawing.Point(18, 95)
+            $pinBox.Width = 150
+            $pinBox.UseSystemPasswordChar = $true
+            $approvalForm.Controls.Add($pinBox)
+
+            $approveButton = New-Object System.Windows.Forms.Button
+            $approveButton.Text = 'TA 承認'
+            $approveButton.Location = New-Object System.Drawing.Point(182, 92)
+            $approveButton.Size = New-Object System.Drawing.Size(120, 29)
+            $approvalForm.Controls.Add($approveButton)
+            $approvalForm.AcceptButton = $approveButton
+
+            $resultLabel = New-Object System.Windows.Forms.Label
+            $resultLabel.Location = New-Object System.Drawing.Point(18, 137)
+            $resultLabel.Size = New-Object System.Drawing.Size(554, 38)
+            $resultLabel.ForeColor = [System.Drawing.Color]::DarkRed
+            $approvalForm.Controls.Add($resultLabel)
+
+            $approveButton.Add_Click({
+                try {
+                    if ([string]::IsNullOrWhiteSpace($pinBox.Text) -or -not (Test-TaUsbUnlock -Pin $pinBox.Text)) {
+                        $resultLabel.Text = 'TA 用 USB と PIN を確認してください．'
+                        return
+                    }
+                    if ((Test-Path -LiteralPath $script:sessionStatePath) -or (Test-InternetConnectivity)) {
+                        $resultLabel.Text = 'PC をオフラインにし，ネットワークの警告を確認してください．'
+                        return
+                    }
+                    $approvalForm.DialogResult = [System.Windows.Forms.DialogResult]::OK
+                } catch {
+                    $resultLabel.Text = '承認を確認できませんでした．TA が状態を確認してください．'
+                } finally {
+                    $pinBox.Clear()
+                }
+            })
+
+            return ($approvalForm.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK)
+        } finally {
+            $approvalForm.Dispose()
+        }
     }
 
     $script:lockScreenOpen = $false
@@ -99,9 +276,10 @@ try {
     function Show-LockScreen {
         if ($script:lockScreenOpen) { return }
         $script:lockScreenOpen = $true
+        $script:isLocked = $true
 
         try {
-            (Get-Date -Format 'yyyy-MM-dd HH:mm:ss') | Out-File -FilePath (Join-Path $script:saveDir $SESSION_STATE_FILENAME) -Encoding UTF8 -Force
+            (Get-NowText 'yyyy-MM-dd HH:mm:ss') | Out-File -LiteralPath $script:sessionStatePath -Encoding UTF8 -Force
         } catch {}
 
         try {
@@ -189,8 +367,7 @@ try {
 
             $lockForm.AcceptButton = $btnSubmit
 
-            $script:isLocked    = $true
-            $script:unlockBusy  = $false
+            $script:unlockBusy = $false
 
             $btnSubmit.Add_Click({
                 if ($script:unlockBusy) { return }
@@ -210,6 +387,11 @@ try {
                     [System.Windows.Forms.Application]::DoEvents()
 
                     if (Test-TaUsbUnlock -Pin $tbPin.Text) {
+                        if (Test-InternetConnectivity) {
+                            $lblStatus.Text = '状態: PC をオフラインにしてから解除してください．'
+                            $lblStatus.ForeColor = [System.Drawing.Color]::LightPink
+                            return
+                        }
                         $lblStatus.Text      = "状態: 解除成功"
                         $lblStatus.ForeColor = [System.Drawing.Color]::LimeGreen
                         $script:isLocked     = $false
@@ -220,6 +402,9 @@ try {
                         $lblStatus.ForeColor = [System.Drawing.Color]::LightPink
                         $tbPin.Text          = ""
                     }
+                } catch {
+                    $lblStatus.Text = '状態: 解除を確認できません．TA が状態を確認してください．'
+                    $lblStatus.ForeColor = [System.Drawing.Color]::LightPink
                 } finally {
                     $script:unlockBusy  = $false
                     $btnSubmit.Enabled  = $true
@@ -234,21 +419,28 @@ try {
 
             $lockForm.Add_Shown({
                 $lockForm.Activate()
-                [Win32]::SetForegroundWindow($lockForm.Handle)
+                if ($script:hasWin32) {
+                    try { [void][Win32]::SetForegroundWindow($lockForm.Handle) } catch {}
+                }
                 $tbPin.Select()
                 $tbPin.Focus()
             })
 
             [void]$lockForm.ShowDialog()
+            if (-not $script:isLocked) {
+                Remove-Item -LiteralPath $script:sessionStatePath -Force -ErrorAction SilentlyContinue
+            }
         } finally {
             $script:lockScreenOpen = $false
-            try { Remove-Item -Path (Join-Path $script:saveDir $SESSION_STATE_FILENAME) -Force -ErrorAction SilentlyContinue } catch {}
         }
     }
 
 
+    # -----------------------------------------------------
+    # 今日のセッションフォルダを探す（日付は必ず西暦）
+    # -----------------------------------------------------
     $script:baseDir  = "$env:LOCALAPPDATA\Microsoft\CaptureSystem"
-    $todayStr        = Get-Date -Format "yyyy_MM_dd"
+    $todayStr        = Get-NowText 'yyyy_MM_dd'
     $targetFolder    = $null
     $foundStudentId  = ""
 
@@ -265,109 +457,259 @@ try {
         }
     }
 
-    if (-not $targetFolder) { exit }
+    if (-not $targetFolder) {
+        throw "本日（$todayStr）のセッションフォルダが見つかりません．"
+    }
 
     $script:saveDir    = $targetFolder.FullName
+    $script:statusFile = Join-Path $script:saveDir 'capture_status.txt'
+    $script:sessionStatePath = Join-Path $script:saveDir $SESSION_STATE_FILENAME
+    if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
+        throw 'PowerShell が制限モードのため，キャプチャを実行できません．TA を呼んでください．'
+    }
+    Write-Status @('STATE=STARTING')
+
+    Initialize-Win32
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+
     $script:studentId  = $foundStudentId
     [int]$script:captureCount = @(Get-ChildItem -Path $script:saveDir -Filter "${script:studentId}_*.jpg" -File -ErrorAction SilentlyContinue).Count
 
-    $textFont   = New-Object System.Drawing.Font("Meiryo UI", 9, [System.Drawing.FontStyle]::Bold)
-    $dummyText  = "  [$($script:studentId)] 試験中: 9999枚 (23:59)  "
-    $textSize   = [System.Windows.Forms.TextRenderer]::MeasureText($dummyText, $textFont)
-    $formWidth  = $textSize.Width + 30
+    # -----------------------------------------------------
+    # 回答用フォルダの場所（start.ps1 が記録したもの）
+    # -----------------------------------------------------
+    $script:answerDirFile   = Join-Path $script:saveDir 'answer_dir.txt'
+    $script:answerPlaceFile = Join-Path $script:saveDir 'answer_place.txt'
+    $script:answerDir       = ''
+    $script:placeLabel      = ''
+    $script:folderMissing   = $false
 
-    $initialText = "[{0}] 試験中: {1}枚 ({2})" -f $script:studentId, $script:captureCount, (Get-Date -Format 'HH:mm')
+    function Update-AnswerInfo {
+        try {
+            if (Test-Path -LiteralPath $script:answerDirFile -PathType Leaf) {
+                $script:answerDir = ([string](Get-Content -LiteralPath $script:answerDirFile -Raw)).Trim()
+            }
+        } catch {}
+        try {
+            if (Test-Path -LiteralPath $script:answerPlaceFile -PathType Leaf) {
+                $script:placeLabel = ([string](Get-Content -LiteralPath $script:answerPlaceFile -Raw)).Trim()
+            }
+        } catch {}
+        if (-not $script:placeLabel) { $script:placeLabel = '回答用フォルダ' }
+    }
+    Update-AnswerInfo
+
+    function Get-BarText {
+        param([datetime]$Now)
+        $timeText = $Now.ToString('HH:mm', [System.Globalization.CultureInfo]::InvariantCulture)
+        if ($script:folderMissing) {
+            return ("[{0}] ！回答用フォルダが元の場所にありません → 手を挙げてTAへ（撮影は継続中 {1}枚）" -f
+                $script:studentId, $script:captureCount)
+        }
+        return ("[{0}] 試験中: {1}枚 ({2}) ｜ 保存先: {3}" -f
+            $script:studentId, $script:captureCount, $timeText, $script:placeLabel)
+    }
+
+    # -----------------------------------------------------
+    # 上部のバー
+    # -----------------------------------------------------
+    $textFont = New-Object System.Drawing.Font("Meiryo UI", 9, [System.Drawing.FontStyle]::Bold)
 
     $script:barForm = New-Object System.Windows.Forms.Form
-    $script:barForm.Size            = New-Object System.Drawing.Size($formWidth, 22)
     $script:barForm.FormBorderStyle = "None"
     $script:barForm.TopMost         = $true
     $script:barForm.ShowInTaskbar   = $false
     $script:barForm.StartPosition   = "Manual"
-    $script:barForm.Location        = New-Object System.Drawing.Point(([int]([System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width / 2) - [int]($formWidth / 2)), 0)
     $script:barForm.BackColor       = [System.Drawing.Color]::Black
 
     $script:label = New-Object System.Windows.Forms.Label
-    $script:label.ForeColor  = [System.Drawing.Color]::Cyan
+    # 新版は緑（旧版は水色）．見た目で新旧を見分けられるようにする
+    $script:label.ForeColor  = [System.Drawing.Color]::Lime
     $script:label.Dock       = "Fill"
     $script:label.TextAlign  = "MiddleCenter"
     $script:label.Font       = $textFont
-    $script:label.Text       = $initialText
     $script:barForm.Controls.Add($script:label)
 
+    $script:barWidthKey = ''
+    function Set-BarLayout {
+        # 文字数が変わる状態（通常／警告）に合わせて幅を決め直す
+        $key = "$($script:folderMissing)|$($script:placeLabel)"
+        if ($key -eq $script:barWidthKey) { return }
+        $script:barWidthKey = $key
+
+        if ($script:folderMissing) {
+            $dummy = "  [$($script:studentId)] ！回答用フォルダが元の場所にありません → 手を挙げてTAへ（撮影は継続中 9999枚）  "
+            $script:barForm.BackColor = [System.Drawing.Color]::DarkRed
+            $script:label.ForeColor   = [System.Drawing.Color]::Yellow
+        } else {
+            $dummy = "  [$($script:studentId)] 試験中: 9999枚 (23:59) ｜ 保存先: $($script:placeLabel)  "
+            $script:barForm.BackColor = [System.Drawing.Color]::Black
+            $script:label.ForeColor   = [System.Drawing.Color]::Lime
+        }
+        $size  = [System.Windows.Forms.TextRenderer]::MeasureText($dummy, $textFont)
+        $width = $size.Width + 30
+        $screenW = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds.Width
+        $script:barForm.Size     = New-Object System.Drawing.Size($width, 22)
+        $script:barForm.Location = New-Object System.Drawing.Point(([int]($screenW / 2) - [int]($width / 2)), 0)
+    }
+
+    Set-BarLayout
+    $script:label.Text = Get-BarText -Now (Get-Date)
+
     $script:barForm.Add_FormClosing({ $_.Cancel = $true })
+
+    if ($script:hasWin32) {
+        $originalStyle = $null
+        try {
+            $handle = $script:barForm.Handle
+            $originalStyle = [Win32]::GetWindowLong($handle, [Win32]::GWL_EXSTYLE)
+            $barFlags = [Win32]::WS_EX_LAYERED -bor [Win32]::WS_EX_TRANSPARENT
+            [void][Win32]::SetWindowLong($handle, [Win32]::GWL_EXSTYLE, ($originalStyle -bor $barFlags))
+            $currentStyle = [Win32]::GetWindowLong($handle, [Win32]::GWL_EXSTYLE)
+            if (($currentStyle -band $barFlags) -ne $barFlags -or
+                -not [Win32]::SetLayeredWindowAttributes($handle, 0, 210, [Win32]::LWA_ALPHA)) {
+                throw '撮影用バーのクリック透過を設定できませんでした．'
+            }
+        } catch {
+            $script:hasWin32 = $false
+            $script:win32Error = $_.Exception.Message
+            if ($null -ne $originalStyle) {
+                try { [void][Win32]::SetWindowLong($handle, [Win32]::GWL_EXSTYLE, $originalStyle) } catch {}
+            }
+        }
+    }
+
+    $captureMode = 'NORMAL'
+    $win32Status = 'OK'
+    if (-not $script:hasWin32) {
+        $captureMode = 'LIMITED'
+        $win32Status = "NG: $script:win32Error"
+        Write-Status @('STATE=NEEDS_TA', 'MODE=LIMITED', "WIN32=$win32Status")
+        if (-not (Request-LimitedModeApproval)) {
+            throw '簡易モードでの撮影に必要な TA の承認が確認できませんでした．'
+        }
+        Write-Status @('STATE=STARTING', 'MODE=LIMITED', "WIN32=$win32Status")
+
+        # 半透明にし，マウスが乗ったら数秒だけ隠す
+        $script:barForm.Opacity = 0.82
+    }
     $script:barForm.Show()
+    $script:barForm.Refresh()
 
-    $style = [Win32]::GetWindowLong($script:barForm.Handle, [Win32]::GWL_EXSTYLE)
-    [void][Win32]::SetWindowLong($script:barForm.Handle, [Win32]::GWL_EXSTYLE, $style -bor [Win32]::WS_EX_LAYERED -bor [Win32]::WS_EX_TRANSPARENT)
-    [void][Win32]::SetLayeredWindowAttributes($script:barForm.Handle, 0, 210, [Win32]::LWA_ALPHA)
-
+    $script:hideUntil = [datetime]::MinValue
     $hoverTimer = New-Object System.Windows.Forms.Timer
     $hoverTimer.Interval = 100
     $hoverTimer.Add_Tick({
-        [void][Win32]::SetWindowPos($script:barForm.Handle, -1, 0, 0, 0, 0, 19)
         $pt      = [System.Windows.Forms.Cursor]::Position
         $isHover = ($pt.X -ge $script:barForm.Left -and $pt.X -le ($script:barForm.Left + $script:barForm.Width) -and
                     $pt.Y -ge $script:barForm.Top  -and $pt.Y -le ($script:barForm.Top  + $script:barForm.Height))
-        if ($isHover) {
-            [void][Win32]::SetLayeredWindowAttributes($script:barForm.Handle, 0, 10,  [Win32]::LWA_ALPHA)
+        if ($script:hasWin32) {
+            [void][Win32]::SetWindowPos($script:barForm.Handle, -1, 0, 0, 0, 0, 19)
+            if ($isHover) {
+                [void][Win32]::SetLayeredWindowAttributes($script:barForm.Handle, 0, 10,  [Win32]::LWA_ALPHA)
+            } else {
+                [void][Win32]::SetLayeredWindowAttributes($script:barForm.Handle, 0, 210, [Win32]::LWA_ALPHA)
+            }
         } else {
-            [void][Win32]::SetLayeredWindowAttributes($script:barForm.Handle, 0, 210, [Win32]::LWA_ALPHA)
+            $now = Get-Date
+            if ($isHover -and $script:barForm.Visible) {
+                $script:barForm.Visible = $false
+                $script:hideUntil = $now.AddSeconds(3)
+            } elseif (-not $script:barForm.Visible -and $now -ge $script:hideUntil) {
+                $script:barForm.Visible = $true
+                $script:barForm.TopMost = $true
+            }
         }
     })
     $hoverTimer.Start()
 
-    $script:nextCaptureTime = Get-Date
+    # -----------------------------------------------------
+    # 撮影（1〜59秒のランダム間隔）
+    # -----------------------------------------------------
+    function Save-CaptureImage {
+        param([datetime]$Now)
+
+        $minX = 0; $minY = 0; $maxX = 0; $maxY = 0
+        foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
+            if ($screen.Bounds.X -lt $minX) { $minX = $screen.Bounds.X }
+            if ($screen.Bounds.Y -lt $minY) { $minY = $screen.Bounds.Y }
+            if (($screen.Bounds.X + $screen.Bounds.Width) -gt $maxX) { $maxX = ($screen.Bounds.X + $screen.Bounds.Width) }
+            if (($screen.Bounds.Y + $screen.Bounds.Height) -gt $maxY) { $maxY = ($screen.Bounds.Y + $screen.Bounds.Height) }
+        }
+        $totalW = $maxX - $minX; $totalH = $maxY - $minY
+
+        if ($totalW -eq 0 -or $totalH -eq 0) {
+            $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
+            $totalW = $bounds.Width; $totalH = $bounds.Height
+            $minX = $bounds.X; $minY = $bounds.Y
+        }
+
+        $boundsSize = New-Object System.Drawing.Size($totalW, $totalH)
+        $bmp = New-Object System.Drawing.Bitmap($totalW, $totalH)
+        $graphics = $null
+        try {
+            $graphics = [System.Drawing.Graphics]::FromImage($bmp)
+            $graphics.CopyFromScreen($minX, $minY, 0, 0, $boundsSize)
+
+            $nextCount = $script:captureCount + 1
+            $timestamp = $Now.ToString('HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+            $fileName = '{0}_{1:D3}_{2}.jpg' -f $script:studentId, $nextCount, $timestamp
+            $filePath = Join-Path $script:saveDir $fileName
+            $bmp.Save($filePath, [System.Drawing.Imaging.ImageFormat]::Jpeg)
+            $script:captureCount = $nextCount
+        } finally {
+            if ($graphics) { $graphics.Dispose() }
+            $bmp.Dispose()
+        }
+    }
+
     $captureTimer = New-Object System.Windows.Forms.Timer
     $captureTimer.Interval = 1000
     $captureTimer.Add_Tick({
         $now = Get-Date
-
-        $script:label.Text = "[{0}] 試験中: {1}枚 ({2})" -f $script:studentId, $script:captureCount, $now.ToString('HH:mm')
+        $script:label.Text = Get-BarText -Now $now
 
         if ($now -ge $script:nextCaptureTime) {
             try {
-                $minX = 0; $minY = 0; $maxX = 0; $maxY = 0
-                foreach ($screen in [System.Windows.Forms.Screen]::AllScreens) {
-                    if ($screen.Bounds.X -lt $minX) { $minX = $screen.Bounds.X }
-                    if ($screen.Bounds.Y -lt $minY) { $minY = $screen.Bounds.Y }
-                    if (($screen.Bounds.X + $screen.Bounds.Width)  -gt $maxX) { $maxX = ($screen.Bounds.X + $screen.Bounds.Width)  }
-                    if (($screen.Bounds.Y + $screen.Bounds.Height) -gt $maxY) { $maxY = ($screen.Bounds.Y + $screen.Bounds.Height) }
-                }
-                $totalW = $maxX - $minX; $totalH = $maxY - $minY
-
-                if ($totalW -eq 0 -or $totalH -eq 0) {
-                    $bounds = [System.Windows.Forms.Screen]::PrimaryScreen.Bounds
-                    $totalW = $bounds.Width; $totalH = $bounds.Height
-                    $minX   = $bounds.X;    $minY   = $bounds.Y
-                }
-
-                $boundsSize = New-Object System.Drawing.Size($totalW, $totalH)
-                $bmp        = New-Object System.Drawing.Bitmap($totalW, $totalH)
-                $g          = [System.Drawing.Graphics]::FromImage($bmp)
-                $g.CopyFromScreen($minX, $minY, 0, 0, $boundsSize)
-
-                $script:captureCount++
-                $timestamp = $now.ToString('HHmmss')
-                $countStr  = "{0:D3}" -f $script:captureCount
-                $fileName  = "{0}_{1}_{2}.jpg" -f $script:studentId, $countStr, $timestamp
-                $filePath  = Join-Path $script:saveDir $fileName
-                $bmp.Save($filePath, [System.Drawing.Imaging.ImageFormat]::Jpeg)
-
-                $script:label.Text = "[{0}] 試験中: {1}枚 ({2})" -f $script:studentId, $script:captureCount, $now.ToString('HH:mm')
-
-                $g.Dispose(); $bmp.Dispose()
+                Save-CaptureImage -Now $now
+                $script:label.Text = Get-BarText -Now $now
             } catch {
                 try {
-                    "Capture Error at $($now.ToString()): $_" | Out-File "$script:saveDir\capture_error.log" -Append -Encoding UTF8
+                    "Capture Error at $(Get-NowText 'yyyy-MM-dd HH:mm:ss'): $_" | Out-File "$script:saveDir\capture_error.log" -Append -Encoding UTF8
                 } catch {}
             }
-
             $script:nextCaptureTime = $now.AddSeconds((Get-Random -Minimum 1 -Maximum 60))
         }
     })
-    $captureTimer.Start()
 
+    # -----------------------------------------------------
+    # 回答用フォルダが元の場所にあるか（5秒ごと）
+    # -----------------------------------------------------
+    $folderTimer = New-Object System.Windows.Forms.Timer
+    $folderTimer.Interval = 5000
+    $folderTimer.Add_Tick({
+        try {
+            Update-AnswerInfo
+            $missing = $false
+            if ($script:answerDir) {
+                $missing = -not (Test-Path -LiteralPath $script:answerDir -PathType Container)
+            }
+            if ($missing -and -not $script:folderMissing) {
+                try {
+                    "[$(Get-NowText 'HH:mm:ss')] 回答用フォルダが見つからない: $script:answerDir" | Out-File "$script:saveDir\folder_warning.log" -Append -Encoding UTF8
+                } catch {}
+            }
+            $script:folderMissing = $missing
+            Set-BarLayout
+            $script:label.Text = Get-BarText -Now (Get-Date)
+        } catch {}
+    })
+    $folderTimer.Start()
+
+    # -----------------------------------------------------
+    # ネットワーク監視
+    # -----------------------------------------------------
     $script:nextPingTime = Get-Date
     $networkTimer = New-Object System.Windows.Forms.Timer
     $networkTimer.Interval = 500
@@ -376,19 +718,31 @@ try {
         if ($now -ge $script:nextPingTime -and -not $script:lockScreenOpen) {
             try {
                 if (Test-InternetConnectivity) {
-                    "[$(Get-Date -Format 'HH:mm:ss')] インターネット接続を検知" | Out-File "$script:saveDir\network_warning.log" -Append -Encoding UTF8
+                    try {
+                        "[$(Get-NowText 'HH:mm:ss')] インターネット接続を検知" | Out-File "$script:saveDir\network_warning.log" -Append -Encoding UTF8
+                    } catch {}
                     Show-LockScreen
                 }
             } catch {}
             $script:nextPingTime = (Get-Date).AddSeconds((Get-Random -Minimum 1 -Maximum 11))
         }
     })
+    # 画像を実際に保存できたことを確認してから，起動完了を知らせる．
+    $firstCaptureTime = Get-Date
+    Save-CaptureImage -Now $firstCaptureTime
+    $script:label.Text = Get-BarText -Now $firstCaptureTime
+    $script:nextCaptureTime = $firstCaptureTime.AddSeconds((Get-Random -Minimum 1 -Maximum 60))
+    $captureTimer.Start()
     $networkTimer.Start()
+    Write-Status @('STATE=RUNNING', "MODE=$captureMode", "WIN32=$win32Status")
 
     [System.Windows.Forms.Application]::Run($script:barForm)
 
 } catch {
+    $msg = "$($_.Exception.Message)"
     try {
-        (Get-Date).ToString() + " Fatal: $_" | Out-File "$env:TEMP\capture_debug.log" -Append -Encoding UTF8
+        (Get-NowText 'yyyy-MM-dd HH:mm:ss') + " Fatal: $msg" | Out-File "$env:TEMP\capture_debug.log" -Append -Encoding UTF8
     } catch {}
+    Write-Status @('STATE=FATAL', "ERROR=$msg")
+    exit 1
 }

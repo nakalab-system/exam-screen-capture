@@ -30,6 +30,17 @@ if ! command -v swift >/dev/null 2>&1; then
     SWIFT_AVAILABLE=0
 fi
 
+is_valid_student_id() (
+    [ "$#" -eq 1 ] || exit 1
+    [ "${#1}" -eq 8 ] || exit 1
+
+    case "$1" in
+        *[!0-9]*) exit 1 ;;
+    esac
+
+    exit 0
+)
+
 test_internet_connectivity() {
     ok_ping=0
     ok_dns=0
@@ -87,11 +98,16 @@ for candidate_dir in "$ROOT_DIR"/*_"$TODAY_STR"; do
     candidate_id=${candidate_name%_"$TODAY_STR"}
     candidate_id_file="$candidate_dir/student_id.txt"
 
-    if [ -f "$candidate_id_file" ] && [ -n "$candidate_id" ]; then
-        RESUME_DIR="$candidate_dir"
-        RESUME_ID=$(tr -d '[:space:]' < "$candidate_id_file")
-        START_MODE="resume"
-        break
+    if [ -f "$candidate_id_file" ]; then
+        candidate_file_id=$(tr -d '\r\n' < "$candidate_id_file")
+
+        if is_valid_student_id "$candidate_id" &&
+           [ "$candidate_file_id" = "$candidate_id" ]; then
+            RESUME_DIR="$candidate_dir"
+            RESUME_ID="$candidate_file_id"
+            START_MODE="resume"
+            break
+        fi
     fi
 done
 
@@ -113,11 +129,9 @@ else
             answer_name=$(basename "$answer_dir")
             candidate_id=${answer_name%_"$TODAY_STR"}
 
-            case "$candidate_id" in
-                ''|*[!0-9]*)
-                    continue
-                    ;;
-            esac
+            if ! is_valid_student_id "$candidate_id"; then
+                continue
+            fi
 
             latest_zip=$(find "$answer_dir" -maxdepth 1 -type f -name "${candidate_id}_${TODAY_STR}_*.zip" | sort | tail -n 1)
             if [ -n "$latest_zip" ]; then
@@ -154,12 +168,20 @@ else
             exit 1
         fi
     else
-        # 学籍番号の入力
-        STUDENT_ID=$(osascript -e 'display dialog "学籍番号を入力してください:" default answer "" buttons {"キャンセル", "次へ"} default button "次へ" cancel button "キャンセル"' -e 'text returned of result' 2>/dev/null)
+        # 学籍番号の入力（半角数字8桁のみ）
+        while true; do
+            STUDENT_ID=$(osascript -e 'display dialog "学籍番号を入力してください（半角数字8桁）:" default answer "" buttons {"キャンセル", "次へ"} default button "次へ" cancel button "キャンセル"' -e 'text returned of result' 2>/dev/null)
 
-        if [ $? -ne 0 ] || [ -z "$STUDENT_ID" ]; then # キャンセルボタン押下 or 何も入力されなかった場合
-            exit 0
-        fi
+            if [ $? -ne 0 ]; then
+                exit 0
+            fi
+
+            if is_valid_student_id "$STUDENT_ID"; then
+                break
+            fi
+
+            osascript -e 'display dialog "【入力エラー】\n学籍番号は半角数字8桁で入力してください。" buttons {"入力し直す"} default button "入力し直す" with icon caution' >/dev/null 2>&1
+        done
 
         SAVE_DIR="$ROOT_DIR/${STUDENT_ID}_${TODAY_STR}"
     fi

@@ -6,12 +6,12 @@ $ErrorActionPreference = 'Stop'
 
 # =========================================================
 # 画面キャプチャ本体（start.ps1 から非表示で起動される）
-#   版: 2026.12.02
+#   版: 2026.12.02e
 #   ・バーの文字色は緑（旧版は水色）
 #   ・バーに回答用フォルダの場所を表示し，フォルダが消えたら赤で警告
 #   ・C# の部品（Add-Type）が使えない PC では，TA の承認後に簡易モードで撮影する
 # =========================================================
-$script:CaptureVersion = '2026.12.02'
+$script:CaptureVersion = '2026.12.02j'
 
 function Get-NowText {
     param([string]$Format)
@@ -78,7 +78,30 @@ public class DpiAware {
     [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
     [DllImport("user32.dll")] public static extern bool IsProcessDPIAware();
 }
+// The status bar must leave keyboard focus in the start console.
+public sealed class CaptureStatusBarForm : System.Windows.Forms.Form {
+    protected override bool ShowWithoutActivation { get { return true; } }
+
+    protected override System.Windows.Forms.CreateParams CreateParams {
+        get {
+            var parameters = base.CreateParams;
+            parameters.ExStyle |= Win32.WS_EX_NOACTIVATE;
+            return parameters;
+        }
+    }
+
+    protected override void WndProc(ref System.Windows.Forms.Message message) {
+        const int WM_MOUSEACTIVATE = 0x0021;
+        const int MA_NOACTIVATEANDEAT = 4;
+        if (message.Msg == WM_MOUSEACTIVATE) {
+            message.Result = new IntPtr(MA_NOACTIVATEANDEAT);
+            return;
+        }
+        base.WndProc(ref message);
+    }
+}
 public class Win32 {
+    public const int WS_EX_NOACTIVATE = 0x08000000;
     public const int WS_EX_LAYERED = 0x80000;
     public const int WS_EX_TRANSPARENT = 0x20;
     public const int GWL_EXSTYLE = -20;
@@ -94,7 +117,9 @@ public class Win32 {
 function Initialize-Win32 {
     try {
         if (-not ('Win32' -as [type])) {
-            Add-Type -TypeDefinition $win32
+            Add-Type -TypeDefinition $win32 -ReferencedAssemblies @(
+                'System.dll', 'System.Windows.Forms.dll', 'System.Drawing.dll'
+            )
         }
         if (-not [DpiAware]::SetProcessDPIAware() -and -not [DpiAware]::IsProcessDPIAware()) {
             throw 'ディスプレイの DPI 対応を有効にできませんでした．'
@@ -112,18 +137,18 @@ function Initialize-Win32 {
 if ($SelfTest) {
     Write-Output "LanguageMode=$($ExecutionContext.SessionState.LanguageMode)"
     if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') { exit 1 }
-    Initialize-Win32
-    if ($script:hasWin32) {
-        Write-Output 'Win32=OK'
-    } else {
-        Write-Output "Win32=NG: $script:win32Error"
-    }
     try {
         Add-Type -AssemblyName System.Windows.Forms
         Add-Type -AssemblyName System.Drawing
         Write-Output 'Forms=OK'
     } catch {
         Write-Output "Forms=NG: $($_.Exception.Message)"
+    }
+    Initialize-Win32
+    if ($script:hasWin32) {
+        Write-Output 'Win32=OK'
+    } else {
+        Write-Output "Win32=NG: $script:win32Error"
     }
     try {
         $bmpT = New-Object System.Drawing.Bitmap(16, 16)
@@ -469,9 +494,9 @@ try {
     }
     Write-Status @('STATE=STARTING')
 
-    Initialize-Win32
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
+    Initialize-Win32
 
     $script:studentId  = $foundStudentId
     [int]$script:captureCount = @(Get-ChildItem -Path $script:saveDir -Filter "${script:studentId}_*.jpg" -File -ErrorAction SilentlyContinue).Count
@@ -516,7 +541,11 @@ try {
     # -----------------------------------------------------
     $textFont = New-Object System.Drawing.Font("Meiryo UI", 9, [System.Drawing.FontStyle]::Bold)
 
-    $script:barForm = New-Object System.Windows.Forms.Form
+    if ('CaptureStatusBarForm' -as [type]) {
+        $script:barForm = New-Object CaptureStatusBarForm
+    } else {
+        $script:barForm = New-Object System.Windows.Forms.Form
+    }
     $script:barForm.FormBorderStyle = "None"
     $script:barForm.TopMost         = $true
     $script:barForm.ShowInTaskbar   = $false
@@ -564,7 +593,7 @@ try {
         try {
             $handle = $script:barForm.Handle
             $originalStyle = [Win32]::GetWindowLong($handle, [Win32]::GWL_EXSTYLE)
-            $barFlags = [Win32]::WS_EX_LAYERED -bor [Win32]::WS_EX_TRANSPARENT
+            $barFlags = [Win32]::WS_EX_LAYERED -bor [Win32]::WS_EX_TRANSPARENT -bor [Win32]::WS_EX_NOACTIVATE
             [void][Win32]::SetWindowLong($handle, [Win32]::GWL_EXSTYLE, ($originalStyle -bor $barFlags))
             $currentStyle = [Win32]::GetWindowLong($handle, [Win32]::GWL_EXSTYLE)
             if (($currentStyle -band $barFlags) -ne $barFlags -or

@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%SystemRoot%"
 title 画面キャプチャ 起動
 
 if not exist "%~dp0start.ps1" goto NOFILE

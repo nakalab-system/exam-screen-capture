@@ -8,7 +8,7 @@ $ErrorActionPreference = 'Stop'
 # 解答ファイルの拡張子（表示用）．どの試験でも .py と .cpp の両方に対応する
 $AnswerExtText = '.py / .cpp'
 
-$script:ScriptVersion = '2026.12.02'
+$script:ScriptVersion = '2026.12.02m'
 
 # ---------------------------------------------------------
 # PowerShell が制限モードだと，キャプチャは動かせない（最初に確認）
@@ -824,8 +824,9 @@ try {
     }
 
     # -----------------------------------------------------
-    # ZIPからのキャプチャデータ復元（成功・失敗にかかわらず元ZIPは消さない）
+    # ZIPから復元する．元ZIPの削除は撮影再開を確認してから行う．
     # -----------------------------------------------------
+    $restoredCapture = $false
     if ($pendingRestoreZip) {
         Write-Host "[処理中] 前回のZIPから画像を復元しています..." -ForegroundColor Cyan
 
@@ -840,6 +841,11 @@ try {
             Expand-Archive -LiteralPath $pendingRestoreZip `
                 -DestinationPath $tempExtract -Force -ErrorAction Stop
 
+            $restoredImage = Get-ChildItem -LiteralPath $tempExtract -File -Recurse -Force |
+                Where-Object { $_.Extension -in @('.jpg', '.jpeg') -and $_.Length -gt 0 } |
+                Select-Object -First 1
+            if (-not $restoredImage) { throw 'ZIP に撮影画像が見つかりません．' }
+
             Get-ChildItem -LiteralPath $tempExtract -Force |
                 ForEach-Object {
                     Copy-Item -LiteralPath $_.FullName `
@@ -847,7 +853,8 @@ try {
                         -Recurse -Force -ErrorAction Stop
                 }
 
-            Write-Host "[復元] ZIPからデータを復元しました（元のZIPも残しています）．" -ForegroundColor Green
+            $restoredCapture = $true
+            Write-Host '[復元] ZIP から撮影データを復元しました．' -ForegroundColor Green
             Write-Log "ZIP復元: $pendingRestoreZip"
         } catch {
             Add-Warning "ZIPからの復元に失敗しました（$($_.Exception.Message)）．元ZIPは削除していません．"
@@ -956,17 +963,17 @@ try {
         Write-Host "[処理中] キャプチャを起動しています（数秒〜十数秒かかります）..." -ForegroundColor Cyan
 
         $psExe = Join-Path $PSHOME 'powershell.exe'
-        $arguments = '-NoProfile -ExecutionPolicy Bypass ' +
-                     '-WindowStyle Hidden -File "' +
-                     $launchPath + '"'
+        $captureStartInfo = New-Object System.Diagnostics.ProcessStartInfo
+        $captureStartInfo.FileName = $psExe
+        $captureStartInfo.WorkingDirectory = $PSHOME
+        $captureStartInfo.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "' + $launchPath + '"'
+        $captureStartInfo.UseShellExecute = $false
+        $captureStartInfo.CreateNoWindow = $true
 
         $captureProcess = $null
         try {
-            $captureProcess = Start-Process `
-                -FilePath $psExe `
-                -ArgumentList $arguments `
-                -WindowStyle Hidden `
-                -PassThru -ErrorAction Stop
+            $captureProcess = [System.Diagnostics.Process]::Start($captureStartInfo)
+            if (-not $captureProcess) { throw '撮影用プロセスを起動できませんでした．' }
         } catch {
             Stop-WithError -Title 'キャプチャを起動できませんでした．' `
                 -Detail @($_.Exception.Message) `
@@ -999,6 +1006,16 @@ try {
     $captureMode = [string]$statusInfo['MODE']
     Write-Log "撮影を確認: PID $($captureProcess.Id) / MODE=$captureMode / $($statusInfo['WIN32'])"
 
+    if ($restoredCapture -and $answerDir -and $statusInfo['STATE'] -eq 'RUNNING') {
+        try {
+            Remove-Item -LiteralPath $pendingRestoreZip -Force -ErrorAction Stop
+            Write-Host '  [再提出] 引き継いだ前回の ZIP を削除しました．' -ForegroundColor Green
+            Write-Log "再開後に前回の ZIP を削除: $pendingRestoreZip"
+        } catch {
+            Add-Warning "前回の ZIP を削除できませんでした（$($_.Exception.Message)）．次回の提出時に整理します．"
+        }
+    }
+
     try {
         attrib +h $baseDir | Out-Null
     } catch {}
@@ -1026,11 +1043,11 @@ try {
     Write-Host ''
 
     if ($answerDir) {
-        if ($pendingRestoreZip) {
+        if ($restoredCapture) {
             Write-Host '  【再提出】 前回の提出の続きからキャプチャを再開しました．' -ForegroundColor Cyan
             Write-Host '     1. 回答用フォルダのファイルを直して保存する' -ForegroundColor Cyan
             Write-Host '     2. 2_submit.bat を実行 → 新しい空の USB で提出' -ForegroundColor Cyan
-            Write-Host '     （古い ZIP は自分で消さない．提出のときに自動で入れ替わります）' -ForegroundColor DarkGray
+            Write-Host '     （次の提出時に新しい ZIP が作られます）' -ForegroundColor DarkGray
             Write-Host ''
         }
         if ($answerMovedFrom) {

@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 # =========================================================
 # 提出（2_submit.bat から呼ばれる）
-#   版: 2026.12.02d
+#   版: 2026.12.02i
 #   1. 提出前チェック（ここではまだキャプチャを止めない）
 #      回収システム (ExamSystem の checker/main.py・signature.py・usb_watcher.py) で
 #      「再提出」になる項目を先に調べ，直せるものはその場で直す
@@ -24,7 +24,7 @@ $StarterNamePrefix     = '^(?:XX238XXX|2X238XXX)'
 $MaxSubmissionMB      = 1000
 $MaxSubmissionFiles   = 2000
 
-$script:ScriptVersion = '2026.12.02d'
+$script:ScriptVersion = '2026.12.02k'
 
 if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
     Write-Host ''
@@ -438,6 +438,38 @@ function Get-CaptureProcesses {
         Where-Object { Test-CommandLineMatches $_.CommandLine $TargetPaths }
 }
 
+function Test-TaStopApproval {
+    param([System.Security.SecureString]$Pin)
+
+    if ($null -eq $Pin -or $Pin.Length -eq 0) { return $false }
+    # capture.ps1 の簡易モード承認と同じ TA 用証明書を確認する．
+    $target = '78B8D5AB594E14DEA918FB22BC126953D26407AC'
+    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Pin)
+    try {
+        $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
+        foreach ($drive in [IO.DriveInfo]::GetDrives()) {
+            try {
+                if ($drive.DriveType -ne 'Removable' -or -not $drive.IsReady) { continue }
+                $root = $drive.RootDirectory.FullName
+                $pfx = Join-Path $root 'ta_unlock.pfx'
+                if (-not (Test-Path -LiteralPath (Join-Path $root 'TA_unlock.key') -PathType Leaf) -or
+                    -not (Test-Path -LiteralPath $pfx -PathType Leaf)) { continue }
+                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $password)
+                try {
+                    if ($cert.HasPrivateKey -and $cert.Thumbprint -eq $target) { return $true }
+                } finally {
+                    $cert.Dispose()
+                }
+            } catch {
+                continue
+            }
+        }
+        return $false
+    } finally {
+        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
+    }
+}
+
 function Stop-CaptureProcess {
     param(
         [string[]]$TargetPaths,
@@ -518,6 +550,26 @@ function Stop-CaptureProcess {
         }
     }
     $script:CaptureStopped = $true
+}
+
+function Request-TaEvidenceSubmission {
+    Write-Host '  撮影 ZIP の提出には TA の承認が必要です．解答が0個の場合，回収側では再提出扱いになります．' -ForegroundColor Yellow
+    if (Read-YesNo '  TA：撮影 ZIP を USB に提出することを承認しますか？ (Y/N)') {
+        Write-Host '  TA 用 USB を挿してください．'
+        $pin = Read-Host '  TA 用 PIN（入力は表示されません）' -AsSecureString
+        try {
+            if (-not (Test-TaStopApproval -Pin $pin)) {
+                Write-Log '撮影 ZIP 提出：TA 承認を確認できませんでした'
+                Write-Host '  TA 用 USB と PIN を確認できませんでした．撮影は続いています．' -ForegroundColor Yellow
+                return $false
+            }
+        } finally {
+            if ($pin) { $pin.Dispose() }
+        }
+        Write-Log '撮影 ZIP 提出：TA 承認を確認しました'
+        return $true
+    }
+    return $false
 }
 
 # =========================================================
@@ -1061,15 +1113,18 @@ function Get-SubmissionCheck {
         [string]$StudentId,
         [string]$MonthDay,
         [string]$SaveDir,
-        [switch]$Deep          # 中身の確認（黄色）もする．USB の確認では使わない
+        [switch]$Deep,         # 中身の確認（黄色）もする．USB の確認では使わない
+        [switch]$AllowTaOverride,
+        [switch]$AllowEvidenceOnly
     )
 
     $issues = New-Object System.Collections.ArrayList
     $planned = @{}     # 同じ名前に2つ直そうとしないため
 
     function Add-Issue {
-        param([string]$Level, [string]$Text, $Fix = $null)
-        [void]$issues.Add([pscustomobject]@{ Level = $Level; Text = $Text; Fix = $Fix })
+        param([string]$Level, [string]$Text, $Fix = $null, [switch]$TaReview)
+        if ($TaReview -and $AllowTaOverride) { $Level = 'WARN' }
+        [void]$issues.Add([pscustomobject]@{ Level = $Level; Text = $Text; Fix = $Fix; TaReview = [bool]$TaReview })
     }
 
     $top = @(Get-ChildItem -LiteralPath $AnswerDir -Force -ErrorAction SilentlyContinue |
@@ -1085,7 +1140,7 @@ function Get-SubmissionCheck {
 
     # --- 解答ファイルが1つもない（回収: コードファイルが 1 個以上必要） -----------
     #     よくある原因（.py.txt・フォルダの中・Jupyter）があれば，その直し方も出す
-    if ($answerFiles.Count -eq 0) {
+    if ($answerFiles.Count -eq 0 -and -not $AllowEvidenceOnly) {
         Add-Issue 'NG' "解答ファイル（$($AnswerExts -join ' / ')）が回答用フォルダの直下に1つもありません"
     }
 
@@ -1095,21 +1150,21 @@ function Get-SubmissionCheck {
         $p = Get-ProposedName -File $f -StudentId $StudentId -MonthDay $MonthDay
         if ($p.NeedNumber) {
             Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（学籍番号_月日_問題番号$($f.Extension.ToLowerInvariant())）" `
-                ([pscustomobject]@{ Kind = 'ask'; Source = $f.FullName; Target = ''; Label = "$($f.Name) → 問題番号を聞いて直す" })
+                ([pscustomobject]@{ Kind = 'ask'; Source = $f.FullName; Target = ''; Label = "$($f.Name) → 問題番号を聞いて直す" }) -TaReview
             continue
         }
         $key = $p.Name.ToLowerInvariant()
         $why = ($p.Reasons -join '・')
         if ($existingNames.ContainsKey($key) -or $planned.ContainsKey($key)) {
             if ($p.IsCopy) {
-                Add-Issue 'NG' "「$($f.Name)」はコピーでできたファイルです．同じ問題の $($p.Name) があるので，要らない方を回答用フォルダから出してください"
+                Add-Issue 'NG' "「$($f.Name)」はコピーでできたファイルです．同じ問題の $($p.Name) があるので，要らない方を回答用フォルダから出してください" -TaReview
             } else {
-                Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）．直すと $($p.Name) になりますが，同じ名前のファイルがすでにあります"
+                Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）．直すと $($p.Name) になりますが，同じ名前のファイルがすでにあります" -TaReview
             }
         } else {
             $planned[$key] = $true
             Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）" `
-                ([pscustomobject]@{ Kind = 'rename'; Source = $f.FullName; Target = (Join-Path $AnswerDir $p.Name); Label = "$($f.Name) → $($p.Name)" })
+                ([pscustomobject]@{ Kind = 'rename'; Source = $f.FullName; Target = (Join-Path $AnswerDir $p.Name); Label = "$($f.Name) → $($p.Name)" }) -TaReview
         }
     }
 
@@ -1128,7 +1183,7 @@ function Get-SubmissionCheck {
                 Label = "「$($f.Name)」の先頭の署名を直す"
             }
             if ($rep.IsNg) {
-                Add-Issue 'NG' "「$($f.Name)」の署名：$($items -join '・')" $sigFix
+                Add-Issue 'NG' "「$($f.Name)」の署名：$($items -join '・')" $sigFix -TaReview
             } else {
                 Add-Issue 'WARN' "「$($f.Name)」の署名：$($items -join '・') → 減点になります" $sigFix
             }
@@ -1692,6 +1747,19 @@ $UsbIgnoreNames = @(
     '.Trashes', '.Spotlight-V100', '.fseventsd', 'IndexerVolumeGuid', 'WPSettings.dat'
 )
 
+function Get-UsbRootItems {
+    param([string]$Root)
+    # 中身として数えるもの：Windows や Mac が勝手に作るもの・空のフォルダは除く
+    @(Get-ChildItem -LiteralPath $root -Force -ErrorAction Stop |
+        Where-Object {
+            if ($UsbIgnoreNames -contains $_.Name -or (Test-IsOsJunk $_.Name $_.PSIsContainer)) { return $false }
+            if (-not $_.PSIsContainer) { return $true }
+            $any = Get-ChildItem -LiteralPath $_.FullName -File -Recurse -Force -ErrorAction SilentlyContinue |
+                Where-Object { -not (Test-IsOsJunk $_.Name $false) } | Select-Object -First 1
+            return ($null -ne $any)
+        })
+}
+
 function Get-UsbDrives {
     param([string]$ExcludeRoot)
     $list = @()
@@ -1701,15 +1769,7 @@ function Get-UsbDrives {
             if (-not $d.IsReady) { continue }
             $root = $d.RootDirectory.FullName
             if ($ExcludeRoot -and $root -ieq $ExcludeRoot) { continue }
-            # 中身として数えるもの：Windows や Mac が勝手に作るもの・空のフォルダは除く
-            $items = @(Get-ChildItem -LiteralPath $root -Force -ErrorAction SilentlyContinue |
-                Where-Object {
-                    if ($UsbIgnoreNames -contains $_.Name -or (Test-IsOsJunk $_.Name $_.PSIsContainer)) { return $false }
-                    if (-not $_.PSIsContainer) { return $true }
-                    $any = Get-ChildItem -LiteralPath $_.FullName -File -Recurse -Force -ErrorAction SilentlyContinue |
-                        Where-Object { -not (Test-IsOsJunk $_.Name $false) } | Select-Object -First 1
-                    return ($null -ne $any)
-                })
+            $items = @(Get-UsbRootItems -Root $root)
             $list += [pscustomobject]@{
                 Root    = $root
                 Letter  = $root.TrimEnd('\')
@@ -1796,7 +1856,7 @@ function Show-ManualUsbGuide {
 function Test-UsbSubmission {
     # USB の中を，回収システム（usb_watcher.py・main.py）と同じ基準で調べる
     # 戻り値: @{ State = 'none' / 'ok' / 'ng'; Drive; Problems = @(@{ Level; Text; Fix }) }
-    param([string]$AnswerDir, [string]$FolderName, [object[]]$Usbs)
+    param([string]$AnswerDir, [string]$FolderName, [object[]]$Usbs, [switch]$AllowTaOverride, [switch]$AllowEvidenceOnly)
 
     $with = @($Usbs | Where-Object { Test-Path -LiteralPath (Join-Path $_.Root $FolderName) -PathType Container })
     if ($with.Count -eq 0) {
@@ -1846,9 +1906,13 @@ function Test-UsbSubmission {
     }
 
     # 提出フォルダの中身（回収の検証と同じ）
-    $chk = Get-SubmissionCheck -AnswerDir $dest -StudentId $sid -MonthDay ($todayStr.Substring(5, 2) + $todayStr.Substring(8, 2)) -SaveDir ''
-    foreach ($it in @($chk.Issues | Where-Object { $_.Level -eq 'NG' })) {
-        Add-UsbProblem 'NG' "USB の $FolderName：$($it.Text)" $rebuild
+    $chk = Get-SubmissionCheck -AnswerDir $dest -StudentId $sid -MonthDay ($todayStr.Substring(5, 2) + $todayStr.Substring(8, 2)) -SaveDir '' -AllowTaOverride:$AllowTaOverride -AllowEvidenceOnly:$AllowEvidenceOnly
+    foreach ($it in @($chk.Issues | Where-Object { $_.Level -eq 'NG' -or ($AllowTaOverride -and $_.TaReview) })) {
+        if ($it.Level -eq 'NG') {
+            Add-UsbProblem 'NG' "USB の $FolderName：$($it.Text)" $rebuild
+        } else {
+            Add-UsbProblem 'WARN' "TA 指示で提出：$($it.Text)"
+        }
     }
     $zips = @(Get-ChildItem -LiteralPath $dest -Filter '*.zip' -File -Force -ErrorAction SilentlyContinue)
     $okZip = @($zips | Where-Object { $_.BaseName -match ('^' + $sid + '_' + [regex]::Escape($todayStr) + '_[0-9]{6}$') })
@@ -1896,22 +1960,30 @@ function Invoke-UsbEject {
     # エクスプローラーの「取り出し」と同じ操作で USB を安全に取り外す．取り外せたら $true
     param([string]$Root)
     $letter = $Root.TrimEnd('\')
-    for ($try = 1; $try -le 3; $try++) {
-        try {
-            $shell = New-Object -ComObject Shell.Application
-            $item = $shell.Namespace(17).ParseName($letter + '\')
-            if (-not $item) { $item = $shell.Namespace(17).ParseName($letter) }
-            if ($item) { $item.InvokeVerb('Eject') }
-        } catch {
-            Write-Log "取り出しの呼び出しに失敗: $($_.Exception.Message)"
+    $shell = $computer = $item = $null
+    try {
+        $shell = New-Object -ComObject Shell.Application
+        $computer = $shell.Namespace(17)
+        $item = $computer.ParseName($Root)
+        if (-not $item) { $item = $computer.ParseName($letter) }
+        if (-not $item) { return $false }
+        $item.InvokeVerb('Eject')
+    } catch {
+        Write-Log "取り出しの呼び出しに失敗: $($_.Exception.Message)"
+        return $false
+    } finally {
+        foreach ($com in @($item, $computer, $shell)) {
+            if ($com -and [Runtime.InteropServices.Marshal]::IsComObject($com)) {
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($com)
+            }
         }
-        # ドライブが消えるまで待つ（最大 10 秒）
-        for ($i = 0; $i -lt 20; $i++) {
-            Start-Sleep -Milliseconds 500
-            $still = @([System.IO.DriveInfo]::GetDrives() | Where-Object {
-                $_.RootDirectory.FullName -ieq ($letter + '\') -and $_.IsReady })
-            if ($still.Count -eq 0) { return $true }
-        }
+    }
+
+    # 取り出しは一度だけ依頼し，対象ドライブだけを確認する．
+    $drive = New-Object System.IO.DriveInfo($Root)
+    for ($i = 0; $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        if (-not $drive.IsReady) { return $true }
     }
     return $false
 }
@@ -1922,7 +1994,9 @@ function Complete-UsbSubmission {
 
     $destAnswers = @(Get-AnswerFiles $Dest)
     Write-Log "USB 確認OK: $Dest （解答 $($destAnswers.Count) 件）"
-    Save-SubmissionReceipt -FolderName $FolderName -ZipName $ZipName
+    if ($destAnswers.Count -gt 0) {
+        Save-SubmissionReceipt -FolderName $FolderName -ZipName $ZipName
+    }
 
     foreach ($w in $Warnings) {
         Write-Host "  [注意] $($w.Text)" -ForegroundColor Yellow
@@ -1934,7 +2008,11 @@ function Complete-UsbSubmission {
 
     Write-Host ''
     Write-Host '==================================================' -ForegroundColor Green
-    Write-Host '   提出OK！ USB へのコピーと確認が終わりました   ' -ForegroundColor Black -BackgroundColor Green
+    if ($destAnswers.Count -eq 0) {
+        Write-Host '  撮影 ZIP の USB コピーと確認が終わりました（解答0個・回収側では再提出）．' -ForegroundColor Yellow
+    } else {
+        Write-Host '   提出OK！ USB へのコピーと確認が終わりました   ' -ForegroundColor Black -BackgroundColor Green
+    }
     Write-Host '==================================================' -ForegroundColor Green
     Write-Host "  USB の中： $FolderName"
     Write-Host "     ZIP 1個 ／ 解答ファイル $($destAnswers.Count)個" -ForegroundColor Cyan
@@ -1944,18 +2022,18 @@ function Complete-UsbSubmission {
         Write-Host '  USB メモリを抜いて，手を挙げて TA に渡してください．' -ForegroundColor Yellow
     } else {
         Write-Host '  USB を自動で取り外せませんでした（USB を開いているウィンドウがあるなど）．' -ForegroundColor Yellow
-        Write-Host '  USB は抜かずに，手を挙げて TA に渡してください（TA が取り外します）．' -ForegroundColor Yellow
+        Write-Host '  USB は挿したまま，手を挙げて TA を呼んでください．' -ForegroundColor Yellow
     }
 }
 
 function Invoke-UsbStep {
     # 空の USB が挿されたら，自動でコピー → 確認 → 安全な取り外し まで行う
-    param([string]$AnswerDir, [string]$FolderName, [string]$ZipName)
+    param([string]$AnswerDir, [string]$FolderName, [string]$ZipName, [switch]$AllowTaOverride, [switch]$AllowEvidenceOnly)
 
     # USB の交換・作り直しでは，PC 側の解答にあるエラーは直らない．
     $sid = $FolderName.Substring(0, 8)
     $monthDay = $FolderName.Substring(14, 2) + $FolderName.Substring(17, 2)
-    $sourceCheck = Get-SubmissionCheck -AnswerDir $AnswerDir -StudentId $sid -MonthDay $monthDay -SaveDir ''
+    $sourceCheck = Get-SubmissionCheck -AnswerDir $AnswerDir -StudentId $sid -MonthDay $monthDay -SaveDir '' -AllowTaOverride:$AllowTaOverride -AllowEvidenceOnly:$AllowEvidenceOnly
     $sourceErrors = @($sourceCheck.Issues | Where-Object { $_.Level -eq 'NG' })
     if ($sourceErrors.Count -gt 0) {
         Stop-WithError -Title '回答用フォルダに直す必要がある項目があり，USB にコピーできません．' `
@@ -2061,7 +2139,7 @@ function Invoke-UsbStep {
         }
 
         # ---- 提出フォルダがすでに USB にある（やり直し・自分でコピーした）----
-        $result = Test-UsbSubmission -AnswerDir $AnswerDir -FolderName $FolderName -Usbs $usbs
+        $result = Test-UsbSubmission -AnswerDir $AnswerDir -FolderName $FolderName -Usbs $usbs -AllowTaOverride:$AllowTaOverride -AllowEvidenceOnly:$AllowEvidenceOnly
         if ($result.State -ne 'none') {
             $ng = @($result.Problems | Where-Object { $_.Level -eq 'NG' })
             $warn = @($result.Problems | Where-Object { $_.Level -eq 'WARN' })
@@ -2076,8 +2154,9 @@ function Invoke-UsbStep {
                     Write-Host '[処理中] USB にコピーしています（抜かないでください）...' -ForegroundColor Cyan
                     [void](Copy-AnswerFolderToUsb -AnswerDir $AnswerDir -UsbRoot $result.Drive.Root)
                     Write-Log "USB 作り直し: $($result.Drive.Root)"
-                    $usbs = @(Get-UsbDrives -ExcludeRoot $answerRoot | Where-Object { -not $_.IsTaKey })
-                    $result = Test-UsbSubmission -AnswerDir $AnswerDir -FolderName $FolderName -Usbs $usbs
+                    $targetUsb = $result.Drive
+                    $targetUsb.Items = @(Get-UsbRootItems -Root $targetUsb.Root)
+                    $result = Test-UsbSubmission -AnswerDir $AnswerDir -FolderName $FolderName -Usbs @($targetUsb) -AllowTaOverride:$AllowTaOverride -AllowEvidenceOnly:$AllowEvidenceOnly
                     $ng = @($result.Problems | Where-Object { $_.Level -eq 'NG' })
                     $warn = @($result.Problems | Where-Object { $_.Level -eq 'WARN' })
                 } catch {
@@ -2149,8 +2228,8 @@ function Invoke-UsbStep {
             $dest = Copy-AnswerFolderToUsb -AnswerDir $AnswerDir -UsbRoot $usb.Root
             Write-Log "USB コピー成功: $dest"
             # 回収と同じ目で USB をもう一度確認する
-            $usbs2 = @(Get-UsbDrives -ExcludeRoot $answerRoot | Where-Object { -not $_.IsTaKey })
-            $check2 = Test-UsbSubmission -AnswerDir $AnswerDir -FolderName $FolderName -Usbs $usbs2
+            $usb.Items = @(Get-UsbRootItems -Root $usb.Root)
+            $check2 = Test-UsbSubmission -AnswerDir $AnswerDir -FolderName $FolderName -Usbs @($usb) -AllowTaOverride:$AllowTaOverride -AllowEvidenceOnly:$AllowEvidenceOnly
             if ($check2.State -eq 'ok') {
                 Complete-UsbSubmission -Usb $usb -FolderName $FolderName -Dest $dest -ZipName $ZipName `
                     -Warnings @($check2.Problems | Where-Object { $_.Level -eq 'WARN' })
@@ -2248,7 +2327,9 @@ try {
             }
             if (Wait-ForEditorsToClose) { continue }
 
-            [void](Invoke-UsbStep -AnswerDir $s.Dir -FolderName $folderName -ZipName $s.Zip.Name)
+            $retryEvidence = @(Get-AnswerFiles $s.Dir).Count -eq 0
+            if ($retryEvidence -and -not (Request-TaEvidenceSubmission)) { exit 3 }
+            [void](Invoke-UsbStep -AnswerDir $s.Dir -FolderName $folderName -ZipName $s.Zip.Name -AllowEvidenceOnly:$retryEvidence)
             Write-Host ''
             exit 0
         }
@@ -2261,6 +2342,16 @@ try {
     }
 
     $saveDir = $sessionDirs[0].FullName
+    $targetPaths = @($secureCapturePath, (Join-Path $PSScriptRoot 'capture.ps1'))
+    $scriptRecordFile = Join-Path $saveDir 'capture_script.txt'
+    if (Test-Path -LiteralPath $scriptRecordFile -PathType Leaf) {
+        try {
+            $recorded = ([string](Get-Content -LiteralPath $scriptRecordFile -Raw)).Trim()
+            if ($recorded) { $targetPaths += $recorded }
+        } catch {}
+    }
+    $targetPaths = @($targetPaths | Select-Object -Unique)
+
     $studentId = $sessionDirs[0].Name.Substring(0, 8)
     $expectedName = "${studentId}_${todayStr}"
 
@@ -2348,6 +2439,8 @@ try {
     #   回収で「再提出」になる項目がなくなるまで，画面を閉じずにやり取りを続ける
     # -----------------------------------------------------
     $check = $null
+    $taOverride = $false
+    $evidenceOnly = $false
     while ($true) {
         [void](Wait-ForEditorsToClose)
         $check = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir $saveDir -Deep
@@ -2382,8 +2475,8 @@ try {
             Write-Host "  まだ回収ではじかれる項目が $($ngItems.Count) 件あります（上の赤い項目）．" -ForegroundColor Red
             Write-Host '  直して保存し，エディタを閉じたら，' -ForegroundColor Yellow
             Write-Host '  この画面に戻って Enter キー → もう一度確認します（キャプチャは続いています）．' -ForegroundColor Yellow
-            $menu = '  （O: 回答用フォルダを開く ／ F: 直す案をもう一度聞く ／ Q: 提出をやめる'
-            $usbCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir ''
+            $menu = '  （O: 回答用フォルダを開く ／ F: 直す案をもう一度聞く ／ Q: 提出をやめる ／ T: 撮影 ZIP を提出（TA 承認）'
+            $usbCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir '' -AllowTaOverride
             $canOverride = @($usbCheck.Issues | Where-Object { $_.Level -eq 'NG' }).Count -eq 0
             if ($canOverride) { $menu += ' ／ S: TA の指示でこのまま提出' }
             Write-Host ($menu + '）') -ForegroundColor DarkGray
@@ -2406,6 +2499,12 @@ try {
                     Write-Host '  直したら，もう一度 2_submit.bat を実行してください（1_start.bat は不要）．' -ForegroundColor Green
                     exit 2
                 }
+            } elseif ($a -eq 't') {
+                if (Request-TaEvidenceSubmission) {
+                    if (Wait-ForEditorsToClose) { continue }
+                    $evidenceOnly = $true
+                    break
+                }
             } elseif ($a -eq 's') {
                 if (-not $canOverride) {
                     Write-Host '  上の赤い項目を直してから提出してください．撮影は続いています．' -ForegroundColor Red
@@ -2414,6 +2513,7 @@ try {
                 Write-SubmissionAttempt -FolderName $expectedName
                 if (Read-YesNo '  本当にこのまま提出しますか？ 回収で再提出になる可能性が高いです (Y/N)') {
                     if (Wait-ForEditorsToClose) { continue }
+                    $taOverride = $true
                     Write-Log "NG $($ngItems.Count) 件のまま提出（S）"
                     break
                 }
@@ -2431,13 +2531,19 @@ try {
         }
         Write-Host '  ・提出するファイルを保存し，エディタを閉じたことを確認してください．'
         Write-Host '  ・提出するとキャプチャが止まります．止まった後に直すときは 1_start.bat から（再提出）．'
-        Write-Host '  （Y: 提出する ／ Enter: もう一度確認する ／ F: 直す案をもう一度聞く ／ Q: やめる）' -ForegroundColor DarkGray
+        Write-Host '  （Y: 提出する ／ Enter: もう一度確認する ／ F: 直す案をもう一度聞く ／ Q: やめる ／ T: 撮影 ZIP を提出（TA 承認））' -ForegroundColor DarkGray
         Write-SubmissionAttempt -FolderName $expectedName
         $a = (ConvertTo-HalfWidth (Read-Host '  提出しますか？')).ToLowerInvariant()
 
         if (@('y', 'yes', 'はい') -contains $a) {
             if (Wait-ForEditorsToClose) { continue }
             break
+        } elseif ($a -eq 't') {
+            if (Request-TaEvidenceSubmission) {
+                if (Wait-ForEditorsToClose) { continue }
+                $evidenceOnly = $true
+                break
+            }
         } elseif ($a -eq 'q' -or $a -eq 'n') {
             Write-Log '提出前チェックで中止'
             Write-Host ''
@@ -2450,7 +2556,7 @@ try {
     }
 
     $ngItems = @($check.Issues | Where-Object { $_.Level -eq 'NG' })
-    $finalCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir ''
+    $finalCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir '' -AllowTaOverride:$taOverride -AllowEvidenceOnly:$evidenceOnly
     $finalErrors = @($finalCheck.Issues | Where-Object { $_.Level -eq 'NG' })
     if ($finalErrors.Count -gt 0) {
         Stop-WithError -Title '回答用フォルダに直す必要がある項目があります．撮影は続いています．' `
@@ -2463,16 +2569,6 @@ try {
     # -----------------------------------------------------
     # キャプチャ停止 → ZIP作成・配置（失敗時は古いZIPをロールバック）
     # -----------------------------------------------------
-    $targetPaths = @($secureCapturePath, (Join-Path $PSScriptRoot 'capture.ps1'))
-    $scriptRecordFile = Join-Path $saveDir 'capture_script.txt'
-    if (Test-Path -LiteralPath $scriptRecordFile -PathType Leaf) {
-        try {
-            $recorded = ([string](Get-Content -LiteralPath $scriptRecordFile -Raw)).Trim()
-            if ($recorded) { $targetPaths += $recorded }
-        } catch {}
-    }
-    $targetPaths = @($targetPaths | Select-Object -Unique)
-
     $timestamp = Get-NowText 'yyyy_MM_dd_HHmmss'
     $zipName = "${studentId}_${timestamp}.zip"
 
@@ -2777,7 +2873,7 @@ try {
     # -----------------------------------------------------
     # USB メモリへ
     # -----------------------------------------------------
-    [void](Invoke-UsbStep -AnswerDir $answerDir -FolderName $expectedName -ZipName $zipName)
+    [void](Invoke-UsbStep -AnswerDir $answerDir -FolderName $expectedName -ZipName $zipName -AllowTaOverride:$taOverride -AllowEvidenceOnly:$evidenceOnly)
 
     Write-ResubmitGuide
     Write-Host ''

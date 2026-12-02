@@ -1,6 +1,6 @@
 @echo off
 setlocal
-cd /d "%~dp0"
+cd /d "%SystemRoot%"
 title íÒèo
 
 if not exist "%~dp0submit.ps1" goto NOFILE

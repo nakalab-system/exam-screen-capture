@@ -380,6 +380,7 @@ function Show-CaptureInterface {
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         Width="760" Height="620" MinWidth="400" MinHeight="365"
         WindowStartupLocation="CenterScreen" Background="#F1F5F9"
+        WindowStyle="None" ResizeMode="CanResizeWithGrip" BorderBrush="#22324A" BorderThickness="1"
         FontFamily="Meiryo UI" FontSize="15" Foreground="#182D48" UseLayoutRounding="True">
   <Window.Resources>
     <Style x:Key="Action" TargetType="Button">
@@ -414,6 +415,32 @@ function Show-CaptureInterface {
       </Setter>
     </Style>
   </Window.Resources>
+  <DockPanel>
+  <!-- 右上の × は出さない（画面下のボタンで操作を終える）．独自のタイトル行でウィンドウの移動と最小化だけを残す． -->
+  <Border Name="TitleBar" DockPanel.Dock="Top" Background="#22324A" Padding="12,0,0,0" Height="34">
+    <DockPanel>
+      <Button Name="MinimizeButton" DockPanel.Dock="Right" Content="最小化"
+              Foreground="#FFFFFF" Background="Transparent" BorderThickness="0" Padding="16,0" FontSize="13" Cursor="Hand">
+        <Button.Template>
+          <ControlTemplate TargetType="Button">
+            <Border Name="Back" Background="{TemplateBinding Background}" Padding="{TemplateBinding Padding}"
+                    BorderBrush="#FFFFFF" BorderThickness="0">
+              <ContentPresenter VerticalAlignment="Center" />
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Back" Property="Background" Value="#3A4F6E" />
+              </Trigger>
+              <Trigger Property="IsKeyboardFocused" Value="True">
+                <Setter TargetName="Back" Property="BorderThickness" Value="2" />
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Button.Template>
+      </Button>
+      <TextBlock Name="TitleText" Foreground="#FFFFFF" FontSize="13" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" />
+    </DockPanel>
+  </Border>
   <Grid>
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
@@ -468,9 +495,17 @@ function Show-CaptureInterface {
       </StackPanel>
     </Border>
   </Grid>
+  </DockPanel>
 </Window>
 '@)
         $window.Title = $Title
+        # 標準のタイトルバー（× を含む）の代わりの行．ドラッグで移動，「最小化」でタスクバーへ．
+        $window.FindName('TitleText').Text = $Title
+        $window.FindName('TitleBar').Add_MouseLeftButtonDown({
+            param($sender, $eventArgs)
+            try { $script:view.Window.DragMove() } catch {}
+        })
+        $window.FindName('MinimizeButton').Add_Click({ $script:view.Window.WindowState = 'Minimized' })
         $area = [System.Windows.SystemParameters]::WorkArea
         $window.Width = [Math]::Min($window.Width, [Math]::Max($window.MinWidth, $area.Width - 30))
         $window.Height = [Math]::Min($window.Height, [Math]::Max($window.MinHeight, $area.Height - 30))

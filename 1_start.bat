@@ -1,52 +1,13 @@
 @echo off
 setlocal
 cd /d "%SystemRoot%"
-title 画面キャプチャ 起動
-
-if not exist "%~dp0start.ps1" goto NOFILE
-if not exist "%~dp0capture.ps1" goto NOFILE
-
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0start.ps1"
-set "RC=%ERRORLEVEL%"
-
-if "%RC%"=="0" goto OK
-if "%RC%"=="9009" goto NOPS
-goto FAIL
-
-:OK
-exit /b 0
+set "engine=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%~dp0launch.ps1" goto NOFILE
+set "resume="
+if "%~1"=="--resubmit" set "resume=-ResumeSubmission"
+start "" "%engine%" -NoLogo -NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0launch.ps1" -Mode Start %resume%
+exit /b
 
 :NOFILE
-echo.
-echo ==================================================
-echo  [起動できません] 必要なファイルが見つかりません．
-echo   場所: "%~dp0"
-echo   ZIP の中から直接ダブルクリックしていませんか？
-echo   CaptureWindows フォルダごとデスクトップにコピーしてから，
-echo   コピーした方の 1_start.bat を実行してください．
-echo ==================================================
-goto WAIT
-
-:NOPS
-echo.
-echo ==================================================
-echo  [起動できません] PowerShell を起動できませんでした．
-echo   この画面を閉じずに，手を挙げて TA を呼んでください．
-echo ==================================================
-goto WAIT
-
-:FAIL
-echo.
-echo ==================================================
-echo  [起動に失敗しました] 終了コード %RC%
-echo   上に出ている赤字・黄色の文字が原因です．
-echo   何も出ていない場合は，ウイルス対策ソフトに
-echo   止められた可能性があります．
-echo   この画面を閉じずに，手を挙げて TA を呼んでください．
-echo   （TA用ログ） "%TEMP%\CaptureSystem_start.log"
-echo ==================================================
-goto WAIT
-
-:WAIT
-pause >nul
+start "" "%engine%" -NoLogo -NoProfile -Sta -WindowStyle Hidden -Command "Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show('ZIP をすべて展開し，プロ概論実技試験用システム_Windows フォルダの中から起動してください．', 'プロ概論実技試験用システム_Windows')"
 exit /b 1

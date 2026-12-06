@@ -1,11 +1,11 @@
 ﻿#requires -Version 5.1
 # =========================================================
 # 提出（2_submit.bat から呼ばれる）
-#   版: 2026.12.02i
+#   版: 2026.12.06a
 #   1. 提出前チェック（ここではまだキャプチャを止めない）
 #      回収システム (ExamSystem の checker/main.py・signature.py・usb_watcher.py) で
 #      「再提出」になる項目を先に調べ，直せるものはその場で直す
-#   2. キャプチャ停止 → 提出用ZIPを回答用フォルダへ
+#   2. 提出用 ZIP を解答用フォルダへ
 #   3. USB メモリへのコピー（自動コピー＋検証／自分でドラッグ）
 # =========================================================
 $ErrorActionPreference = 'Stop'
@@ -24,16 +24,11 @@ $StarterNamePrefix     = '^(?:XX238XXX|2X238XXX)'
 $MaxSubmissionMB      = 1000
 $MaxSubmissionFiles   = 2000
 
-$script:ScriptVersion = '2026.12.02k'
+$script:ScriptVersion = '2026.12.06a'
 
-if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
-    Write-Host ''
-    Write-Host '==================================================' -ForegroundColor Red
-    Write-Host '[提出できません] PowerShell が制限モードになっています．' -ForegroundColor Red
-    Write-Host "  LanguageMode = $($ExecutionContext.SessionState.LanguageMode)" -ForegroundColor Yellow
-    Write-Host 'この画面を閉じずに，手を挙げて TA を呼んでください．' -ForegroundColor Yellow
-    Write-Host '==================================================' -ForegroundColor Red
-    exit 1
+if (-not (Get-Command Set-CaptureStage -ErrorAction SilentlyContinue)) {
+    & (Join-Path $PSScriptRoot 'launch.ps1') -Mode Submit
+    exit $LASTEXITCODE
 }
 
 # =========================================================
@@ -58,15 +53,30 @@ function Format-Time {
 }
 
 $script:TempLog = Join-Path $env:TEMP 'CaptureSystem_submit.log'
+# 学生ごとの提出ログ（提出状態 workflow.json と同じ場所）．TEMP が消されても教員が追えるようにする．
+# 提出 ZIP には入れない（試験後の検証は ZIP 内の項目を決まった名前に限っているため）．
+$script:SessionLog = ''
+$script:RunId = 'submit#' + [guid]::NewGuid().ToString('N').Substring(0, 6) + "/pid$PID"
 $script:CaptureStopped = $false
+$script:CaptureStateKnown = $false   # 撮影の状態を確かめたあとだけ，エラー画面に撮影の状態を出す
+$script:ExitUnconfirmed = $false     # 退出確定後に撮影の終了を確認できなかった
+$script:ZipCreatedNote = @()         # 直前に作った提出用 ZIP の案内（USB 待ちの画面に出す）
+$script:UsbResultView = $null        # USB 提出の結果画面（確認から戻ったときに出し直す）
+$script:ZipCreatedDetail = ''        # ZIP 作成直後の撮影の状態（TA 向けの詳細欄に出す）
+$script:LastCaptureStateDetail = ''
+$script:ActiveSessionDir = ''
+$script:FixBackupDir = ''            # 自動修正の前の解答を残す場所（学生別の記録フォルダ）
 $script:SubmissionHistoryRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\CaptureSystemSubmissionHistory'
 
 function Write-Log {
     param([string]$Message)
-    $line = '[{0}] {1}' -f (Get-NowText 'yyyy-MM-dd HH:mm:ss'), $Message
-    try {
-        Add-Content -LiteralPath $script:TempLog -Value $line -Encoding UTF8
-    } catch {}
+    $line = '[{0}] [{1}] {2}' -f (Get-NowText 'yyyy-MM-dd HH:mm:ss'), $script:RunId, $Message
+    foreach ($path in @($script:TempLog, $script:SessionLog)) {
+        if (-not $path) { continue }
+        try {
+            Add-Content -LiteralPath $path -Value $line -Encoding UTF8
+        } catch {}
+    }
 }
 
 function ConvertTo-HalfWidth {
@@ -87,52 +97,102 @@ function ConvertTo-HalfWidth {
     return $sb.ToString().Trim()
 }
 
-function Read-YesNo {
-    param([string]$Prompt)
-    while ($true) {
-        $answer = (ConvertTo-HalfWidth (Read-Host $Prompt)).ToLowerInvariant()
-        if (@('y', 'yes', 'はい') -contains $answer) { return $true }
-        if (@('n', 'no', 'いいえ', 'ん') -contains $answer) { return $false }
-        Write-Host '  Y か N を入力して Enter キーを押してください．' -ForegroundColor Yellow
+function Get-ExamAiApplications {
+    param([object[]]$Processes = @(Get-Process -ErrorAction Stop))
+    $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+    foreach ($process in $Processes) {
+        try {
+            if ($process.SessionId -ne $session) { continue }
+            $name = $process.ProcessName
+            if ($name -match '^(ChatGPT|Claude|LM Studio|LMStudio|Jan|GPT4All|AnythingLLM|Msty|Ollama App)$') {
+                $process
+                continue
+            }
+            if ($name -notmatch '^(chrome|msedge|firefox|brave|opera|msedge_proxy|Copilot|Ollama)$') { continue }
+            if ($process.MainWindowHandle -ne [IntPtr]::Zero -and
+                $process.MainWindowTitle -match '^(ChatGPT|Claude|(?:Google )?Gemini|(?:Microsoft )?Copilot|Perplexity|DeepSeek|Ollama)(?:$|\s+[-–—|:]\s+)') {
+                $process
+            }
+        } catch {
+            # プロセス一覧を取得してからウィンドウが閉じられる場合がある．
+        }
+    }
+}
+
+function Get-ExamBluetoothState {
+    # Bluetooth を無効化する操作は行わず，Windows が報告する無線の状態を読む．
+    if ($script:examRadioUnavailable) { return 'Unknown' }
+    try {
+        if (-not $script:examRadioAsTask) {
+            Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+            $null = [Windows.Devices.Radios.Radio, Windows.System.Devices, ContentType=WindowsRuntime]
+            $operationType = [System.Collections.Generic.IReadOnlyList[Windows.Devices.Radios.Radio]]
+            $openMethod = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+                $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and
+                $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+            } | Select-Object -First 1
+            $script:examRadioAsTask = $openMethod.MakeGenericMethod($operationType)
+        }
+        if (-not $script:examRadioTask) {
+            $operation = [Windows.Devices.Radios.Radio]::GetRadiosAsync()
+            $script:examRadioTask = $script:examRadioAsTask.Invoke($null, @($operation))
+        }
+        if (-not $script:examRadioTask.Wait(500)) { return 'Unknown' }
+        $radios = $script:examRadioTask.Result
+        $script:examRadioTask = $null
+        $bluetooth = @($radios | Where-Object { $_.Kind -eq 'Bluetooth' })
+        if (@($bluetooth | Where-Object { $_.State -eq 'On' }).Count) { return 'On' }
+        if (@($bluetooth | Where-Object { $_.State -eq 'Unknown' }).Count) { return 'Unknown' }
+        return 'Off'
+    } catch {
+        $script:examRadioUnavailable = $true
+        return 'Unknown'
     }
 }
 
 function Wait-ForEditorsToClose {
-    # 同じ Windows セッションのエディタを調べる．Jupyter はウィンドウがないこともある．
-    $editorNames = @{
-        'Code'            = 'Visual Studio Code'
-        'Code - Insiders' = 'Visual Studio Code Insiders'
-        'devenv'          = 'Visual Studio'
-        'notepad'         = 'メモ帳'
-        'notepad++'       = 'Notepad++'
-        'pythonw'         = 'IDLE / Python'
-    }
-    $sessionId = [System.Diagnostics.Process]::GetCurrentProcess().SessionId
     $waited = $false
+    $feedback = ''
     while ($true) {
-        $openEditors = @(
-            Get-Process -ErrorAction Stop | ForEach-Object {
-                $processName = $_.ProcessName
-                if ($editorNames.ContainsKey($processName) -or $processName -like 'jupyter*') {
-                    if ($_.SessionId -eq $sessionId) {
-                        if ($processName -like 'jupyter*') { 'Jupyter' }
-                        else { $editorNames[$processName] }
-                    }
-                }
-            } | Sort-Object -Unique
-        )
-        if ($openEditors.Count -eq 0) { return $waited }
+        $bluetooth = Get-ExamBluetoothState
+        if ($bluetooth -eq 'On') { $script:submitBluetoothConfirmed = $false }
+        $items = @(if ($bluetooth -eq 'On') {
+            [pscustomobject]@{
+                Title = 'Bluetooth をオフにする'
+                Instruction = 'タスクバー右下のクイック設定で Bluetooth をオフにしてください．'
+                Settings = 'ms-settings:bluetooth'; ConfirmRadio = ''; Note = ''; Windows = @()
+            }
+        } elseif ($bluetooth -eq 'Unknown' -and -not $script:submitBluetoothConfirmed) {
+            [pscustomobject]@{
+                Title = 'Bluetooth の設定を確認する'
+                Instruction = '「設定を開く」を押し，Bluetooth がオフであることを確認してください．'
+                Settings = 'ms-settings:bluetooth'; ConfirmRadio = 'Bluetooth'; Note = ''; Windows = @()
+            }
+        })
+        $processes = @(Get-Process -ErrorAction Stop)
+        $aiIds = @(Get-ExamAiApplications -Processes $processes | ForEach-Object Id)
+        $items += @(Get-CaptureApplicationReview -Processes $processes -AiIds $aiIds)
+        if ($items.Count -eq 0) { return $waited }
 
         $waited = $true
-        $names = $openEditors -join '、'
-        Write-Host "  エディタが開いています（$names）．保存してから閉じて，Enter を押してください．" -ForegroundColor Yellow
-        $answer = ConvertTo-HalfWidth (Read-Host '  （Q: 提出をやめる）')
-        if ($answer -eq 'q') {
-            Write-Log 'エディタを閉じる待機中に提出を中止'
-            Write-Host '  提出をやめました．' -ForegroundColor Green
+        $reply = Read-CaptureReview -Items $items -Title '提出の準備' -Cancel '提出をやめる' -Feedback $feedback -CanRetainSubmission:([bool]$script:ActiveWorkflow.latest)
+        if ($reply.RetainSubmission) {
+            Exit-KeepingSubmission
+            continue
+        }
+        if ($reply.Cancelled) {
+            Write-Log '提出前の確認で中止'
+            Set-CaptureStage -Title '提出を中止しました' -Description 'まだ提出していません．準備ができたら，もう一度 2_submit.bat を開いてください．' -Guide '4-1'
+            Write-CaptureStateCallout
+            Wait-CaptureClose
             if ($script:CaptureStopped) { exit 3 }
             exit 2
         }
+        if ($reply.Checked -contains 'Bluetooth') {
+            $script:submitBluetoothConfirmed = $true
+            Write-Log '学生が Bluetooth のオフを確認'
+        }
+        $feedback = $reply.Feedback
     }
 }
 
@@ -145,10 +205,14 @@ function Write-SubmissionAttempt {
             $completed = @(Get-ChildItem -LiteralPath $historyDir -Filter '*.zip.ok' -File -Force -ErrorAction Stop).Count
         }
         $attempt = $completed + 1
-        Write-Host "  この PC では $attempt 回目の提出です（2 回目以降は 1 回につき 5% 減点．最後の提出を採点）" -ForegroundColor Cyan
+        if ($attempt -ge 2) {
+            Write-CaptureCallout -Tone Warning -Title "この PC では $attempt 回目の提出（再提出）です" -Lines @('2 回目以降は 1 回につき 5% 減点されます．採点するのは最後の提出です．')
+        } else {
+            Write-CaptureCallout -Tone Info -Lines @('この PC では 1 回目の提出です（2 回目以降は 1 回につき 5% 減点．最後の提出を採点します）．')
+        }
     } catch {
         Write-Log "提出回数の確認に失敗: $($_.Exception.Message)"
-        Write-Host '  この PC の提出回数を確認できませんでした．' -ForegroundColor Yellow
+        Write-CaptureCallout -Tone Warning -Lines @('この PC の提出回数を確認できませんでした．')
     }
 }
 
@@ -162,61 +226,136 @@ function Save-SubmissionReceipt {
         $stream = [System.IO.File]::Open($receipt, [System.IO.FileMode]::OpenOrCreate,
             [System.IO.FileAccess]::Write, [System.IO.FileShare]::ReadWrite)
         $stream.Dispose()
+        return $true
     } catch {
-        Write-Log "提出回数の記録に失敗: $($_.Exception.Message)"
-        Write-Host '  この PC の提出回数を記録できませんでした．TA に伝えてください．' -ForegroundColor Yellow
+        # 画面への表示は呼び出し側で，USB の結果と一緒に出す．
+        Write-Log "提出回数の記録に失敗: $receipt / $($_.Exception.Message)"
+        return $false
     }
 }
 
 function Assert-CaptureReadyForSubmission {
-    param([string]$SaveDir)
-    $path = Join-Path $SaveDir 'capture_status.txt'
-    if (Test-Path -LiteralPath $path -PathType Leaf) {
-        $state = Get-Content -LiteralPath $path -ErrorAction Stop |
-            Where-Object { $_ -match '^STATE=' } | Select-Object -First 1
-        if ($state -in @('STATE=STARTING', 'STATE=NEEDS_TA', 'STATE=FATAL')) {
-            Stop-WithError -Title 'キャプチャの開始を確認できていません．' `
-                -Hint @('1_start.bat の表示を確認し，TA の案内を受けてください．')
+    param([string]$SaveDir, [switch]$PassStatus)
+    $live = Get-LiveCaptureStatus $SaveDir
+    if (-not $live -or $live.STATE -ne 'RUNNING' -or $live.SNAPSHOT -ne 'ATOMIC') {
+        $script:CaptureStopped = -not $live
+        if ($live) {
+            # 撮影のプロセスはあるが，撮影中（RUNNING）でないか，この版の提出に必要な撮影ではない．学生には直せない．
+            # 撮影が続いているとは言い切れないので，撮影の状態の表示は出さない．
+            $script:CaptureStateKnown = $false
+            Stop-WithError -Title '撮影の状態を確認できません' `
+                -Detail @("STATE=$($live.STATE) / MODE=$($live.MODE) / SNAPSHOT=$($live.SNAPSHOT) / VERSION=$($live.VERSION)") `
+                -Hint @('撮影の画面（上部のバー）はそのままにしてください．TA が撮影の状態と版を確認します．')
         }
+        # 状態ファイルやプロセスを確認できない．1_start.bat は動作中の撮影があればそれを引き継ぐので，開き直しても安全．
+        $script:CaptureStateKnown = $false
+        Stop-WithError -SelfFix -Guide '4-5' -Title '撮影が動いていることを確認できません' `
+            -Detail @('撮影の状態ファイルが見つからないか，記録されたプロセスが終了しています．') `
+            -Hint @(
+                'この画面を閉じて，1_start.bat を開いてください．撮影が止まっていれば再開し，動いていればそのまま引き継ぎます（前の撮影画像は残っています）．',
+                '画面上部のバーで撮影枚数が増えることを確かめてから，もう一度 2_submit.bat を開いてください．'
+            )
     }
+    if ($PassStatus) { return $live }
 }
 
-function Write-ResubmitGuide {
-    # 再提出のしかた（キャプチャの再起動が必要なことを必ず伝える）
-    Write-Host ''
-    Write-Host '  【提出した後に直したくなったら（再提出）】' -ForegroundColor Cyan
-    Write-Host '    1. まず 1_start.bat を実行して，キャプチャを再開する（同じ学籍番号）' -ForegroundColor Cyan
-    Write-Host '    2. 回答用フォルダのファイルを直して保存する' -ForegroundColor Cyan
-    Write-Host '    3. 2_submit.bat を実行 → 新しい空の USB で提出' -ForegroundColor Cyan
-    Write-Host '    ※ キャプチャを止めたままファイルだけ直して出すのは不可' -ForegroundColor Yellow
+function Get-CaptureStateLine {
+    # いまの撮影の状態を確かめて，学生向けの1行にする．状態は詳細欄とログにも残す．
+    param([string]$SaveDir, [switch]$StoppedByTa, [string]$Context)
+    # 状態を読めなくても，ZIP の結果の案内は止めない．
+    $live = $null
+    $readFailed = $false
+    try { $live = Get-LiveCaptureStatus $SaveDir } catch { $readFailed = $true; Write-Log "撮影の状態を確認できません: $($_.Exception.Message)" }
+    $state = $(if ($readFailed) { '状態を読めない' } elseif ($live) { "STATE=$($live.STATE)" } else { 'プロセスを確認できない' })
+    $script:LastCaptureStateDetail = "撮影の状態（$Context）: $state"
+    Write-Log "${Context}の撮影の状態: $state"
+    Write-CaptureDetail $script:LastCaptureStateDetail
+    if ($live -and $live.STATE -eq 'RUNNING') {
+        if ($StoppedByTa) { return '撮影はまだ続いています（TA が確認します）．' }
+        return '撮影は続いています．'
+    }
+    if (-not $live -and -not $readFailed -and $StoppedByTa) { return '撮影は止まっています（TA の承認で止めました）．' }
+    return '撮影が動いていることを確認できません（手を挙げて TA を呼んでください）．'
+}
+
+function Write-CaptureStateCallout {
+    # 画面を出すその時点の撮影の状態を確かめて伝える．前に調べた結果は使わない．
+    #   撮影中（RUNNING）→ 緑「撮影は続いています」  プロセスなし → 橙「確認できません」
+    #   プロセスはあるが撮影中でない・セッションが未確定（画面の二重起動など）→ 何も言わない
+    #   -OnlyProblems : 撮影中のときは何も出さない（ふだんの画面を散らかさない）
+    param([switch]$OnlyProblems)
+    $live = $null
+    $known = $false
+    if ($script:ActiveSessionDir) {
+        try {
+            $live = Get-LiveCaptureStatus $script:ActiveSessionDir
+        } catch {
+            # 状態を読めないときは「確認できない」として扱い，案内を出す．
+            Write-Log "撮影の状態を確認できません: $($_.Exception.Message)"
+            $live = $null
+        }
+        $known = $true
+    } elseif ($script:CaptureStateKnown -and $script:CaptureStopped) {
+        $known = $true   # 今日の撮影の記録そのものがない
+    }
+    if (-not $known) { return }
+    $state = $(if ($live) { "STATE=$($live.STATE)" } else { 'プロセスを確認できない' })
+    if ($live -and $live.STATE -eq 'RUNNING') {
+        if ($OnlyProblems) { return }
+        Write-CaptureDetail "撮影の状態: $state"
+        Write-CaptureCallout -Tone Success -Title '撮影は続いています' -Lines @('撮影したデータは消していません．')
+        return
+    }
+    Write-CaptureDetail "撮影の状態: $state"
+    Write-Log "画面表示時の撮影の状態: $state"
+    if ($OnlyProblems) {
+        Write-CaptureCallout -Tone Warning -Title '撮影が動いていることを確認できません' -Lines @(
+            'これまでに撮影したデータは消していません．',
+            '画面上部のバーで撮影枚数が増えているか確かめ，増えていなければ手を挙げて TA を呼んでください．'
+        )
+    } elseif (-not $live) {
+        Write-CaptureCallout -Tone Warning -Title '撮影が動いていることを確認できません' -Lines @('これまでに撮影したデータは消していません．')
+    }
 }
 
 function Stop-WithError {
+    # 原因を画面に出したまま終了する．
+    #   既定      : TA を呼ぶ表示（赤）．-Hint は補足として学生にも見せる．
+    #   -SelfFix  : 学生が自分で対処できる表示（橙）．-Hint は「やること」として見せる．
+    #   -Items    : 学生が直す項目の一覧（提出前に直す項目など）．
+    #   -Detail   : 例外の文言やパスなど TA・教員向けの情報で，詳細欄とログにだけ出す．
     param(
         [string]$Title,
         [string[]]$Detail = @(),
-        [string[]]$Hint = @()
+        [string[]]$Hint = @(),
+        [string[]]$Items = @(),
+        [switch]$SelfFix,
+        [string]$Guide = ''
     )
-    Write-Log "FATAL: $Title / $($Detail -join ' / ')"
+    $kind = $(if ($SelfFix) { 'SELF' } else { 'TA' })
+    Write-Log ("FATAL[$kind]: $Title / 項目: $(@($Items | Where-Object { $_ }) -join ' / ')" +
+        " / 詳細: $(@($Detail | Where-Object { $_ }) -join ' / ') / 案内: $(@($Hint | Where-Object { $_ }) -join ' / ')")
 
-    Write-Host ''
-    Write-Host '==================================================' -ForegroundColor Red
-    Write-Host "[提出できません] $Title" -ForegroundColor Red
-    Write-Host '==================================================' -ForegroundColor Red
-    foreach ($d in $Detail) {
-        if ($d) { Write-Host "  $d" -ForegroundColor Yellow }
-    }
-    foreach ($h in $Hint) {
-        if ($h) { Write-Host "  $h" -ForegroundColor Yellow }
-    }
-    Write-Host ''
-    if ($script:CaptureStopped) {
-        Write-Host '  キャプチャは止まっています．データは消していません．' -ForegroundColor Yellow
+    if ($SelfFix) {
+        Set-CaptureStage -Title $Title -Description '次の手順で対処できます．うまくいかないときは，手を挙げて TA を呼んでください．' -Tone Warning -Action Self -Guide $Guide
     } else {
-        Write-Host '  キャプチャはまだ止めていません（撮影は続いています）．' -ForegroundColor Green
+        Set-CaptureStage -Title $Title -Description '手を挙げて TA を呼び，この画面を見せてください．画面は閉じずにそのままにしてください．' -Tone Error -Guide $Guide
     }
-    Write-Host '  この画面を閉じずに，手を挙げて TA を呼んでください．' -ForegroundColor Cyan
-    Write-Host "  （TA用）ログ: $script:TempLog" -ForegroundColor DarkGray
+    Write-CaptureStateCallout
+    if (@($Items | Where-Object { $_ }).Count) { Write-CaptureCallout -Tone Error -Title '直す必要がある項目' -Lines @($Items | ForEach-Object { "・$_" }) }
+    if (@($Hint | Where-Object { $_ }).Count) {
+        if ($SelfFix) {
+            Write-CaptureCallout -Tone Warning -Title 'やること' -Lines $Hint
+        } else {
+            Write-CaptureCallout -Tone Info -Title '補足' -Lines $Hint
+        }
+    }
+    foreach ($d in $Detail) {
+        if ($d) { Write-CaptureDetail "原因: $d" }
+    }
+    Write-CaptureDetail "提出ログ　$script:TempLog"
+    if ($script:SessionLog) { Write-CaptureDetail "提出ログ（学生別）　$script:SessionLog" }
+    if ($SelfFix) { Wait-CaptureClose } else { Wait-CaptureClose -KeepForTa }
     exit 1
 }
 
@@ -399,7 +538,7 @@ function Find-AnswerFolders {
 }
 
 function Get-AnswerDirProblem {
-    # 回答用フォルダとして使えるか．使えなければ理由を返す
+    # 解答用フォルダとして使えるか．使えなければ理由を返す
     param(
         [string]$Path,
         [string]$ExpectedName,
@@ -436,38 +575,6 @@ function Get-CaptureProcesses {
         -Filter "Name = 'powershell.exe'" `
         -ErrorAction Stop |
         Where-Object { Test-CommandLineMatches $_.CommandLine $TargetPaths }
-}
-
-function Test-TaStopApproval {
-    param([System.Security.SecureString]$Pin)
-
-    if ($null -eq $Pin -or $Pin.Length -eq 0) { return $false }
-    # capture.ps1 の簡易モード承認と同じ TA 用証明書を確認する．
-    $target = '78B8D5AB594E14DEA918FB22BC126953D26407AC'
-    $pointer = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($Pin)
-    try {
-        $password = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($pointer)
-        foreach ($drive in [IO.DriveInfo]::GetDrives()) {
-            try {
-                if ($drive.DriveType -ne 'Removable' -or -not $drive.IsReady) { continue }
-                $root = $drive.RootDirectory.FullName
-                $pfx = Join-Path $root 'ta_unlock.pfx'
-                if (-not (Test-Path -LiteralPath (Join-Path $root 'TA_unlock.key') -PathType Leaf) -or
-                    -not (Test-Path -LiteralPath $pfx -PathType Leaf)) { continue }
-                $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($pfx, $password)
-                try {
-                    if ($cert.HasPrivateKey -and $cert.Thumbprint -eq $target) { return $true }
-                } finally {
-                    $cert.Dispose()
-                }
-            } catch {
-                continue
-            }
-        }
-        return $false
-    } finally {
-        [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($pointer)
-    }
 }
 
 function Stop-CaptureProcess {
@@ -552,24 +659,17 @@ function Stop-CaptureProcess {
     $script:CaptureStopped = $true
 }
 
-function Request-TaEvidenceSubmission {
-    Write-Host '  撮影 ZIP の提出には TA の承認が必要です．解答が0個の場合，回収側では再提出扱いになります．' -ForegroundColor Yellow
-    if (Read-YesNo '  TA：撮影 ZIP を USB に提出することを承認しますか？ (Y/N)') {
-        Write-Host '  TA 用 USB を挿してください．'
-        $pin = Read-Host '  TA 用 PIN（入力は表示されません）' -AsSecureString
-        try {
-            if (-not (Test-TaStopApproval -Pin $pin)) {
-                Write-Log '撮影 ZIP 提出：TA 承認を確認できませんでした'
-                Write-Host '  TA 用 USB と PIN を確認できませんでした．撮影は続いています．' -ForegroundColor Yellow
-                return $false
-            }
-        } finally {
-            if ($pin) { $pin.Dispose() }
-        }
-        Write-Log '撮影 ZIP 提出：TA 承認を確認しました'
-        return $true
-    }
-    return $false
+function Read-SubmissionTaAction {
+    param([System.Collections.IDictionary]$Choices)
+
+    $pin = Read-CaptureTaApproval -Title 'TA 用の操作を開く' -Description 'TA 用 USB を挿し，PIN を入力してください．' -Back '提出画面に戻る'
+    if ($null -eq $pin) { return }
+    $pin.Dispose()
+    Write-Log 'TA 用の操作を認証'
+    Set-CaptureStage -Title 'TA 用の操作' -Description '必要な操作を選んでください．' -Tone Warning -Guide 'none'
+    $choicesWithBack = [ordered]@{ back = '提出画面に戻る' }
+    foreach ($choice in $Choices.GetEnumerator()) { $choicesWithBack[$choice.Key] = $choice.Value }
+    return (Read-CaptureChoice -Text '' -Choices $choicesWithBack)
 }
 
 # =========================================================
@@ -623,46 +723,176 @@ function Test-IsAnswerExt {
 }
 
 function Get-AnswerFiles {
-    # 回答用フォルダ直下の解答ファイル（回収側が「コード」として数えるもの）
+    # 解答用フォルダ直下の解答ファイル（回収側が「コード」として数えるもの）
     param([string]$Dir)
     @(Get-ChildItem -LiteralPath $Dir -File -Force -ErrorAction SilentlyContinue |
         Where-Object { (Test-IsAnswerExt $_.Extension) -and -not (Test-IsOsJunk $_.Name $false) } |
         Sort-Object Name)
 }
 
-function Read-TextFileInfo {
-    # signature.py の read_source と同じ：UTF-8 → だめなら CP932．書き戻せるよう文字コード・改行も覚える
+function Get-AnswerFileHash {
     param([string]$Path)
-    $bytes = [System.IO.File]::ReadAllBytes($Path)
-    $bom = ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and $bytes[2] -eq 0xBF)
-    $kind = 'utf8'
-    try {
-        $strict = New-Object System.Text.UTF8Encoding($false, $true)
-        $text = $strict.GetString($bytes)
-        if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
-    } catch {
-        $kind = 'cp932'
-        $text = [System.Text.Encoding]::GetEncoding(932).GetString($bytes)
+    return (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+}
+
+function Save-FixArchive {
+    # 自動修正で外した解答を，学生別の記録フォルダへ移して残す．
+    # 同じドライブなら移動，別のドライブならコピーして中身を照合してから元を消す（照合が合わなければ元を残して失敗）．
+    #   -ExpectedSha256 : 残すはずの中身．記録フォルダに入った中身が違えば（直前に保存が入った），
+    #                     中身は記録フォルダに残したうえで失敗し，TA の確認に回す．
+    param([string]$Source, [string]$Label, [string]$Extension, [string]$ExpectedSha256 = '')
+    [void](New-Item -Path $script:FixBackupDir -ItemType Directory -Force -ErrorAction Stop)
+    $target = Join-Path $script:FixBackupDir ('{0}_{1}{2}' -f (Get-Date).ToString('HHmmss'), $Label, $Extension)
+    $marker = Join-Path $script:FixBackupDir 'needs_ta_review.txt'
+    $markerLine = "$(Get-Date -Format 'yyyy-MM-dd HH:mm:ss') $target"
+    if ([IO.Path]::GetPathRoot($Source) -ieq [IO.Path]::GetPathRoot($target)) {
+        # 移したあとで失敗しても開き直しで進めないよう，移す前に TA 確認の目印を置き，照合できたら外す．
+        # 目印を置けなければ移さない（控えは解答用フォルダに残り，TA の確認に回る）．
+        Add-Content -LiteralPath $marker -Value $markerLine -Encoding UTF8 -ErrorAction Stop
+        [IO.File]::Move($Source, $target)
+        # ここから先で失敗したら，控えは記録フォルダにある．その場所を TA に渡せるようにしておく．
+        $script:AnswerBackupKept = $target
+        $archivedHash = Get-AnswerFileHash $target
+        if (-not $ExpectedSha256 -or $archivedHash -eq $ExpectedSha256) {
+            # 照合できた → この控えの目印だけを外す（ほかの控えの目印は残す）．
+            $rest = @(Get-Content -LiteralPath $marker -Encoding UTF8 -ErrorAction Stop | Where-Object { $_ -ne $markerLine })
+            if ($rest.Count) { Set-Content -LiteralPath $marker -Value $rest -Encoding UTF8 -ErrorAction Stop }
+            else { Remove-Item -LiteralPath $marker -Force -ErrorAction Stop }
+        }
+    } else {
+        # 写して照合するあいだ，元の控えをほかから書き込み・改名できないように開いておく．
+        # すでに書き込み中のハンドルがあれば開けずに失敗し，控えは解答用フォルダに残る．
+        # （PowerShell の変数名は大文字小文字を区別しないので，引数 $Source と別の名前にする．）
+        $sourceStream = [IO.File]::Open($Source, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        try {
+            $copyStream = [IO.File]::Open($target, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            try { $sourceStream.CopyTo($copyStream); $copyStream.Flush($true) } finally { $copyStream.Dispose() }
+            $sourceStream.Position = 0
+            $sha = [Security.Cryptography.SHA256]::Create()
+            try { $archivedHash = [BitConverter]::ToString($sha.ComputeHash($sourceStream)).Replace('-', '') } finally { $sha.Dispose() }
+            if ($archivedHash -ne (Get-AnswerFileHash $target)) {
+                throw '控えを記録フォルダへ正しく写せませんでした．'
+            }
+            if ($ExpectedSha256 -and $archivedHash -ne $ExpectedSha256) {
+                throw '控えの中身が修正前の解答と一致しません．'   # 元の控えは解答用フォルダに残る
+            }
+        } finally {
+            $sourceStream.Dispose()
+        }
+        [IO.File]::Delete($Source)
     }
-    $nl = "`n"
-    if ($text.Contains("`r`n")) { $nl = "`r`n" }
-    return [pscustomobject]@{ Text = $text; Kind = $kind; Bom = $bom; Newline = $nl }
+    Write-Log "自動修正で外した解答を記録フォルダに残しました: $target"
+    if ($ExpectedSha256 -and $archivedHash -ne $ExpectedSha256) {
+        # 同じドライブで移したあとに分かった場合．中身は記録フォルダにあり，目印も残したままなので，
+        # 提出画面を開き直しても TA が確認するまで進めない．
+        $script:AnswerBackupKept = $target
+        throw '記録フォルダに残した控えの中身が，修正前の解答と一致しません．'
+    }
+    $script:AnswerBackupKept = ''
+    return $target
+}
+
+function Save-AnswerFileSafely {
+    # 解答ファイルを書き換えるときは，同じフォルダの一時ファイルに書いてから置き換える．
+    # 一時ファイルへの書き込みが失敗しても，元の解答は空や書きかけにならない．
+    # 一時ファイルは .incoming_*.partial（提出前の確認・USB コピーの対象外）にする．
+    #   -CreateOnly     : 新しく作るファイル．同じ名前のファイルが現れていたら上書きせず失敗する．
+    #   -ExpectedSha256 : 修正案を作ったときの中身．その後に学生が保存していたら置き換えずに失敗する．
+    param([string]$Path, [string]$Text, [Text.Encoding]$Encoding, [switch]$CreateOnly, [string]$ExpectedSha256 = '')
+    $dir = [IO.Path]::GetDirectoryName($Path)
+    $name = [IO.Path]::GetFileName($Path)
+    $token = [guid]::NewGuid().ToString('N')
+    $temp = Join-Path $dir ".incoming_$token.partial"
+    $backup = Join-Path $dir ".incoming_$token.bak"        # 置き換えで外した，元の解答
+    $displaced = Join-Path $dir ".incoming_$token.undo"    # 元に戻すときに外した内容
+    $script:AnswerBackupKept = ''
+    $keepBackup = $false
+    $keepDisplaced = $false
+    try {
+        if (-not $CreateOnly) {
+            # 外した解答を残す場所を，書き換える前に用意する．用意できなければ既存の解答は書き換えない（自分で直してもらう）．
+            $ready = $false
+            if ($script:FixBackupDir) {
+                try {
+                    [void](New-Item -Path $script:FixBackupDir -ItemType Directory -Force -ErrorAction Stop)
+                    # フォルダがあるだけでなく，中にファイルを作れることも書き換えの前に確かめる．
+                    $probe = Join-Path $script:FixBackupDir ".wtest_$token"
+                    [IO.File]::WriteAllText($probe, 'OK')
+                    [IO.File]::Delete($probe)
+                    $ready = $true
+                } catch {
+                    Write-Log "記録フォルダを用意できません: $script:FixBackupDir / $($_.Exception.Message)"
+                }
+            }
+            if (-not $ready) { throw '修正前の解答を残す場所を用意できないため，自動修正はしません．' }
+        }
+        [IO.File]::WriteAllText($temp, $Text, $Encoding)
+        if ($CreateOnly) {
+            [IO.File]::Move($temp, $Path)   # 置き換え先があれば IOException
+            return
+        }
+        if (-not [IO.File]::Exists($Path)) { throw "$name が見つかりません．" }
+        if ($ExpectedSha256 -and (Get-AnswerFileHash $Path) -ne $ExpectedSha256) {
+            throw "$name は修正案を作ったあとに変更されています．"
+        }
+        $fixHash = Get-AnswerFileHash $temp
+        # 置き換えで外した元の中身は，照合が終わるまで控えとして消さない（置き換えが途中で失敗した場合も）．
+        $keepBackup = $true
+        [IO.File]::Replace($temp, $Path, $backup)
+        if ($ExpectedSha256 -and (Get-AnswerFileHash $backup) -ne $ExpectedSha256) {
+            # 照合のあとに保存が割り込んでいた → 学生が保存した内容に戻す．
+            $keepDisplaced = $true
+            [IO.File]::Replace($backup, $Path, $displaced)
+            $keepBackup = $false          # 控えは元の場所に戻った
+            # 外した修正後の版も消さずに記録フォルダへ残す．修正案そのものでなければ（さらに保存が入った）解答用フォルダに残して TA へ．
+            if ((Get-AnswerFileHash $displaced) -eq $fixHash) {
+                [void](Save-FixArchive -Source $displaced -Label "$($token.Substring(0, 8))_undone" -Extension ([IO.Path]::GetExtension($Path)) -ExpectedSha256 $fixHash)
+                $keepDisplaced = $false
+            }
+            throw "$name は修正案を作ったあとに変更されていたため，保存された内容に戻しました．"
+        }
+        # 照合済みの控えも消さず，学生別の記録フォルダへ移して残す（古いハンドルからの保存が控え側に入っても失わない）．
+        # 移す直前にもう一度照合し，変わっていれば解答用フォルダに残して TA の確認に回す．
+        if ($ExpectedSha256 -and (Get-AnswerFileHash $backup) -ne $ExpectedSha256) {
+            throw "$name は修正中に変更された可能性があります．"
+        }
+        [void](Save-FixArchive -Source $backup -Label "$($token.Substring(0, 8))_before" -Extension ([IO.Path]::GetExtension($Path)) -ExpectedSha256 $ExpectedSha256)
+        $keepBackup = $false
+    } finally {
+        # 後始末の失敗で元の原因を隠さない．確かめられなかった控えは消さずに残す．
+        $leftovers = @($temp)
+        if (-not $keepBackup) { $leftovers += $backup }
+        if (-not $keepDisplaced) { $leftovers += $displaced }
+        foreach ($leftover in $leftovers) {
+            try {
+                if ([IO.File]::Exists($leftover)) { [IO.File]::Delete($leftover) }
+            } catch {
+                Write-Log "一時ファイルを削除できません: $leftover / $($_.Exception.Message)"
+            }
+        }
+        foreach ($kept in @($(if ($keepBackup) { $backup }), $(if ($keepDisplaced) { $displaced }))) {
+            if ($kept -and [IO.File]::Exists($kept)) {
+                $script:AnswerBackupKept = $kept
+                Write-Log "解答の控えを残しました（TA が確認）: $kept / 対象 $Path"
+            }
+        }
+    }
 }
 
 function Write-TextFileLike {
     # 元と同じ文字コード（BOM の有無も）・改行で書き戻す
-    param([string]$Path, [string]$Text, $Info)
+    param([string]$Path, [string]$Text, $Info, [string]$ExpectedSha256 = '')
     if ($Info.Kind -eq 'utf8') {
         $enc = New-Object System.Text.UTF8Encoding($Info.Bom)
     } else {
         $enc = [System.Text.Encoding]::GetEncoding(932)
     }
-    [System.IO.File]::WriteAllText($Path, $Text, $enc)
+    Save-AnswerFileSafely -Path $Path -Text $Text -Encoding $enc -ExpectedSha256 $ExpectedSha256
 }
 
 function Read-SourceText {
     param([string]$Path)
-    return (Read-TextFileInfo $Path).Text
+    return (Read-CaptureSourceFile -Path $Path).Text
 }
 
 $script:SigLineRegex = [regex]'^[\s*#/]*(?<label>[^：:\n]{1,24}?)\s*[：:](?<value>.*)$'
@@ -780,12 +1010,20 @@ function Get-HeaderReport {
     $no = Get-ProblemNoFromName (Split-Path -Leaf $Path)
 
     $r = [pscustomobject]@{
-        IdMismatch = ''; NeedId = $false; NeedName = $false; NeedDate = $false; NeedProblem = $false
+        IdMismatch = ''; HasIncompleteId = $false; NeedId = $false; NeedName = $false; NeedDate = $false; NeedProblem = $false
         ProblemNo = $no; Items = @(); IsNg = $false
     }
 
-    # 学籍番号・氏名（回収側 signature.py と同じ判定）
-    if ($null -eq $sidV -or (Test-SignaturePlaceholder $sidV)) {
+    # 署名欄に英数字が混在した番号があれば，配布時の仮番号を除いて修正を求める．
+    $sidKey = (ConvertTo-Nfkc $sidV) -replace '[\s\-‐－ー_]', ''
+    $sidToken = [regex]::Match($sidKey, '^[A-Za-z0-9]+').Value
+    $r.HasIncompleteId = $sidToken -match '[A-Z]' -and $sidToken -match '[0-9]' -and
+        $sidKey -notin $SignaturePlaceholders
+    if ($r.HasIncompleteId) {
+        $r.NeedId = $true
+        $r.IsNg = $true
+        $r.Items += "学籍番号「$($sidV.Trim())」に英字が残っています．数字8桁の $StudentId に直してください．"
+    } elseif ($null -eq $sidV -or (Test-SignaturePlaceholder $sidV)) {
         $r.NeedId = $true
         $r.Items += '学籍番号が未記入（XX のまま）'
     } else {
@@ -823,7 +1061,7 @@ function Get-HeaderReport {
 }
 
 function Get-HeaderDefaults {
-    # 同じ回答用フォルダのほかの解答ファイルから，科目名・試験名を借りる（署名を丸ごと足すとき用）
+    # 同じ解答用フォルダのほかの解答ファイルから，科目名・試験名を借りる（署名を丸ごと足すとき用）
     param([string]$AnswerDir)
     $d = @{ subject = ''; exam = '' }
     foreach ($f in @(Get-AnswerFiles $AnswerDir)) {
@@ -845,7 +1083,7 @@ function Get-HeaderFixPlan {
     # 署名を直す案．戻り値: 修正後の本文・変更の説明・文字コード情報
     param([string]$Path, [string]$StudentId, $Report, [string]$Name, $Defaults)
 
-    $info = Read-TextFileInfo $Path
+    $info = Read-CaptureSourceFile -Path $Path
     $text = $info.Text
     $isPy = ([System.IO.Path]::GetExtension($Path).ToLowerInvariant() -eq '.py')
     $changes = @()
@@ -1059,7 +1297,7 @@ function Get-SignatureProblems {
 
 function Get-ProposedName {
     # 解答ファイル名を「学籍番号_月日_問題番号.拡張子」に直した名前を考える
-    # 戻り値: @{ Name = 直した名前 or ''; Reasons = @(); NeedNumber = $bool; IsCopy = $bool }
+    # 戻り値: 修正後の名前・理由・問題番号を確認するか・コピー名か・学籍番号に英字が混ざっているか．
     param([System.IO.FileInfo]$File, [string]$StudentId, [string]$MonthDay)
 
     $ext = $File.Extension.ToLowerInvariant()
@@ -1077,13 +1315,17 @@ function Get-ProposedName {
     if ($s2 -ne $s) { $reasons += '区切りが _ ではない' }
     $s = $s2
 
+    $nameId = [regex]::Match($s, '^[0-9A-Za-z]{8}(?=[_0-9]|$)').Value
+    $hasIncompleteId = $nameId -match '[A-Z]' -and $nameId -match '[0-9]'
     $sid = ''; $date = ''; $num = ''
-    if ($s -match '^([0-9X]{5}X{3})_*([0-9]{4}|MMDD)?_*([0-9]{1,2})$') {
-        # 配布された初期コードの名前のまま（2X238XXX_1203_01 など）
-        $placeholder = $Matches[1]
+    if ($s -match '^([0-9X]{5}X{3})_*([0-9]{4}|MMDD)?_*([0-9]{1,2})$' -or
+        ($hasIncompleteId -and $s -match '^([0-9A-Z]{8})_*([0-9]{4}|MMDD)?_*([0-9]{1,2})$')) {
+        $sid = $Matches[1]
         $num = $Matches[3]
+        $reason = "学籍番号「$sid」に英字が残っています"
+        if ($sid -in $SignaturePlaceholders) { $reason = "配布されたときの名前（$sid）のまま" }
         $proposed = '{0}_{1}_{2:D2}{3}' -f $StudentId, $MonthDay, [int]$num, $ext
-        return @{ Name = $proposed; Reasons = @("配布されたときの名前（$placeholder）のまま"); NeedNumber = $false; IsCopy = $false }
+        return @{ Name = $proposed; Reasons = @($reason); NeedNumber = $false; IsCopy = $isCopy; HasIncompleteId = $hasIncompleteId }
     }
     if ($s -match '^([0-9]{8})_*([0-9]{4})_*([0-9]{1,2})$') {
         $sid = $Matches[1]; $date = $Matches[2]; $num = $Matches[3]
@@ -1091,7 +1333,7 @@ function Get-ProposedName {
         $sid = $Matches[1]; $num = $Matches[2]
         $reasons += '月日がない'
     } else {
-        return @{ Name = ''; Reasons = @('学籍番号_月日_問題番号 の形ではない'); NeedNumber = $true; IsCopy = $isCopy }
+        return @{ Name = ''; Reasons = @('学籍番号_月日_問題番号 の形ではない'); NeedNumber = $true; IsCopy = $isCopy; HasIncompleteId = $hasIncompleteId }
     }
 
     if ($sid -ne $StudentId) { $reasons += "学籍番号が違う（$sid）" }
@@ -1100,14 +1342,12 @@ function Get-ProposedName {
     if ($reasons.Count -eq 0) { $reasons += '_ の位置が違う' }
 
     $proposed = '{0}_{1}_{2:D2}{3}' -f $StudentId, $MonthDay, [int]$num, $ext
-    return @{ Name = $proposed; Reasons = $reasons; NeedNumber = $false; IsCopy = $isCopy }
+    return @{ Name = $proposed; Reasons = $reasons; NeedNumber = $false; IsCopy = $isCopy; HasIncompleteId = $false }
 }
 
 function Get-SubmissionCheck {
-    # 回答用フォルダを，回収システムと同じ基準で調べる
-    #   NG  : 回収で「再提出」になるもの（checker/main.py・usb_watcher.py）
-    #   WARN: 回収でも黄色の警告になるもの（signature.py の「署名がありません」）
-    #   回収が見ていない項目は調べない
+    # 回収側の検査に先立ち，提出できる形かどうかを調べる．
+    # NG は提出前に修正が必要．WARN は署名の未記入など，確認を促す注意．
     param(
         [string]$AnswerDir,
         [string]$StudentId,
@@ -1141,35 +1381,38 @@ function Get-SubmissionCheck {
     # --- 解答ファイルが1つもない（回収: コードファイルが 1 個以上必要） -----------
     #     よくある原因（.py.txt・フォルダの中・Jupyter）があれば，その直し方も出す
     if ($answerFiles.Count -eq 0 -and -not $AllowEvidenceOnly) {
-        Add-Issue 'NG' "解答ファイル（$($AnswerExts -join ' / ')）が回答用フォルダの直下に1つもありません"
+        Add-Issue 'NG' "解答ファイル（$($AnswerExts -join ' / ')）が解答用フォルダの直下に1つもありません"
     }
 
     # --- 解答ファイルの名前（回収: コードファイル名不正・日付不一致・学籍番号の食い違い）
     foreach ($f in $answerFiles) {
         if ($f.Name -match $okPattern) { continue }
         $p = Get-ProposedName -File $f -StudentId $StudentId -MonthDay $MonthDay
+        $taReview = -not $p.HasIncompleteId
         if ($p.NeedNumber) {
-            Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（学籍番号_月日_問題番号$($f.Extension.ToLowerInvariant())）" `
-                ([pscustomobject]@{ Kind = 'ask'; Source = $f.FullName; Target = ''; Label = "$($f.Name) → 問題番号を聞いて直す" }) -TaReview
+            $why = "学籍番号_月日_問題番号$($f.Extension.ToLowerInvariant())"
+            if ($p.HasIncompleteId) { $why = '学籍番号に英字が残っています．学籍番号は数字8桁です．' }
+            Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）" `
+                ([pscustomobject]@{ Kind = 'ask'; Source = $f.FullName; Target = ''; Label = "$($f.Name) → 問題番号を聞いて直す" }) -TaReview:$taReview
             continue
         }
         $key = $p.Name.ToLowerInvariant()
         $why = ($p.Reasons -join '・')
         if ($existingNames.ContainsKey($key) -or $planned.ContainsKey($key)) {
             if ($p.IsCopy) {
-                Add-Issue 'NG' "「$($f.Name)」はコピーでできたファイルです．同じ問題の $($p.Name) があるので，要らない方を回答用フォルダから出してください" -TaReview
+                Add-Issue 'NG' "「$($f.Name)」はコピーでできたファイルです．同じ問題の $($p.Name) があるので，要らない方を解答用フォルダから出してください" -TaReview:$taReview
             } else {
-                Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）．直すと $($p.Name) になりますが，同じ名前のファイルがすでにあります" -TaReview
+                Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）．直すと $($p.Name) になりますが，同じ名前のファイルがすでにあります" -TaReview:$taReview
             }
         } else {
             $planned[$key] = $true
             Add-Issue 'NG' "「$($f.Name)」の名前が決まりと違います（$why）" `
-                ([pscustomobject]@{ Kind = 'rename'; Source = $f.FullName; Target = (Join-Path $AnswerDir $p.Name); Label = "$($f.Name) → $($p.Name)" }) -TaReview
+                ([pscustomobject]@{ Kind = 'rename'; Source = $f.FullName; Target = (Join-Path $AnswerDir $p.Name); Label = "$($f.Name) → $($p.Name)" }) -TaReview:$taReview
         }
     }
 
-    # --- 署名（signature.py と同じ）------------------------------------------------
-    #     学籍番号の食い違い → 再提出（id_mismatch: reject）／ 学籍番号・氏名の未記入 → 警告
+    # --- 署名 ---------------------------------------------------------------------
+    #     学籍番号の食い違い・英字が残った番号 → 修正必須 ／ 学籍番号・氏名の未記入 → 警告
     foreach ($f in $answerFiles) {
         if ($f.Name.StartsWith('.')) { continue }
         try {
@@ -1183,7 +1426,7 @@ function Get-SubmissionCheck {
                 Label = "「$($f.Name)」の先頭の署名を直す"
             }
             if ($rep.IsNg) {
-                Add-Issue 'NG' "「$($f.Name)」の署名：$($items -join '・')" $sigFix -TaReview
+                Add-Issue 'NG' "「$($f.Name)」の署名：$($items -join '・')" $sigFix -TaReview:(-not $rep.HasIncompleteId)
             } else {
                 Add-Issue 'WARN' "「$($f.Name)」の署名：$($items -join '・') → 減点になります" $sigFix
             }
@@ -1194,8 +1437,7 @@ function Get-SubmissionCheck {
 
     # --- リンク・大きさ・ファイル数（usb_watcher の inspect_submission） ----------
     try {
-        $all = @(Get-ChildItem -LiteralPath $AnswerDir -Recurse -Force -ErrorAction SilentlyContinue |
-            Where-Object { -not (Test-IsOsJunk $_.Name $_.PSIsContainer) })
+        $all = @(Get-UsbPayloadFiles -AnswerDir $AnswerDir)
         $links = @($all | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint })
         if ($links.Count -gt 0) {
             Add-Issue 'NG' "ショートカット（リンク）が入っています：$($links[0].Name)（リンクがあると受け付けられません）"
@@ -1208,10 +1450,10 @@ function Get-SubmissionCheck {
                 Measure-Object -Property Length -Sum).Sum
         }
         if ($bytes -gt ($MaxSubmissionMB * 1MB)) {
-            Add-Issue 'NG' ("提出が大きすぎます（約 {0:N0} MB，上限 $MaxSubmissionMB MB）．要らないファイルを回答用フォルダから出してください" -f ($bytes / 1MB))
+            Add-Issue 'NG' ("提出が大きすぎます（約 {0:N0} MB，上限 $MaxSubmissionMB MB）．要らないファイルを解答用フォルダから出してください" -f ($bytes / 1MB))
         }
         if (($files.Count + 1) -gt $MaxSubmissionFiles) {
-            Add-Issue 'NG' "ファイルが多すぎます（$($files.Count) 個，上限 $MaxSubmissionFiles 個）．要らないファイルを回答用フォルダから出してください"
+            Add-Issue 'NG' "ファイルが多すぎます（$($files.Count) 個，上限 $MaxSubmissionFiles 個）．要らないファイルを解答用フォルダから出してください"
         }
     } catch {}
 
@@ -1224,7 +1466,6 @@ function Get-SubmissionCheck {
         $noAnswer = ($answerFiles.Count -eq 0)
         $causeLevel = 'WARN'
         if ($noAnswer) { $causeLevel = 'NG' }
-        $outDir = Join-Path (Split-Path -Parent $AnswerDir) "提出しないもの_$StudentId"
         $submissionZipPattern = '^[0-9]{8}_[0-9]{4}_[0-9]{2}_[0-9]{2}_[0-9]{6}\.zip$'
 
         # 直下の解答ファイルのハッシュ（同じ中身の確認用）
@@ -1279,7 +1520,7 @@ function Get-SubmissionCheck {
                     $shown = @($codeEntries | Select-Object -First 3 | ForEach-Object { Split-Path -Leaf $_ }) -join ', '
                     Add-Issue $causeLevel "ZIP「$($f.Name)」の中に解答らしいファイル（$shown）があります．ZIP は提出のときに取り除かれるので，中身は提出されません" `
                         ([pscustomobject]@{ Kind = 'zip-extract'; Source = $f.FullName; Entries = $codeEntries; Target = $AnswerDir
-                            Label = "ZIP「$($f.Name)」の中の $($codeEntries.Count) 個のファイルを回答用フォルダへ取り出す" })
+                            Label = "ZIP「$($f.Name)」の中の $($codeEntries.Count) 個のファイルを解答用フォルダへ取り出す" })
                 } else {
                     Add-Issue 'INFO' "ZIP「$($f.Name)」は，提出のときに自動で退避して取り除きます（問題の ZIP なら問題ありません）"
                 }
@@ -1326,6 +1567,7 @@ function Get-SubmissionCheck {
         $vsGenerated = @('pch.cpp', 'stdafx.cpp', 'dllmain.cpp')
         $moveOut = @()
         foreach ($d in @($top | Where-Object { $_.PSIsContainer })) {
+            if ($d.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
             $inside = @(Get-ChildItem -LiteralPath $d.FullName -Force -Recurse -Depth 1 -ErrorAction SilentlyContinue)
             $names = @($inside | ForEach-Object { $_.Name.ToLowerInvariant() })
             $kind = 'フォルダ'
@@ -1336,7 +1578,7 @@ function Get-SubmissionCheck {
             } elseif (@($names | Where-Object { $_ -like '*.in' -or $_ -like '*.out' -or $_ -eq 'テストケース' -or $_ -eq 'rules.yaml' -or $_ -match $StarterNamePrefix }).Count -gt 0) {
                 $kind = '配布された問題のフォルダ'
             } elseif ($d.Name -match '^[0-9]{8}_[0-9]{4}_[0-9]{2}_[0-9]{2}$') {
-                $kind = '回答用フォルダの中にもう1つ入れたフォルダ'
+                $kind = '解答用フォルダの中にもう1つ入れたフォルダ'
             } elseif (@('__pycache__', '.vscode', '.idea', '.vs', '.git') -contains $d.Name.ToLowerInvariant()) {
                 $kind = 'エディタや Python が作るフォルダ'
             }
@@ -1346,6 +1588,7 @@ function Get-SubmissionCheck {
             $cands = @(Get-ChildItem -LiteralPath $d.FullName -File -Recurse -Depth 4 -Force -ErrorAction SilentlyContinue |
                 Where-Object {
                     if (-not (Test-IsAnswerExt $_.Extension) -or (Test-IsOsJunk $_.Name $false)) { return $false }
+                    if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { return $false }
                     if ($_.Length -le 0 -or $_.Length -gt 1MB) { return $false }
                     if ($vsGenerated -contains $_.Name.ToLowerInvariant()) { return $false }
                     if ($_.Name -match $StarterNamePrefix) { return $false }                      # 配布された初期コード
@@ -1368,9 +1611,8 @@ function Get-SubmissionCheck {
                         $planned[$key] = $true
                         Add-Issue $causeLevel "「$rel」がフォルダの中に入っています（直下にないと提出されません）" `
                             ([pscustomobject]@{ Kind = 'copy'; Source = $c.FullName; Target = $topPath; Label = "$rel を直下へコピー" })
-                    } elseif ($c.LastWriteTime -gt (Get-Item -LiteralPath $topPath).LastWriteTime.AddSeconds(2)) {
-                        Add-Issue 'WARN' "フォルダの中の「$rel」（$(Format-Time $c.LastWriteTime) 保存）の方が，直下の $($c.Name) より新しくて中身が違います" `
-                            ([pscustomobject]@{ Kind = 'overwrite'; Source = $c.FullName; Target = $topPath; Label = "直下の $($c.Name) を，フォルダの中の新しい版で上書き" })
+                    } else {
+                        Add-Issue 'WARN' "「$rel」と同名のファイルが直下にあります．提出する内容を確認してください"
                     }
                 } else {
                     Add-Issue $causeLevel ("「$rel」（$(Format-Time $c.LastWriteTime) 保存）は$kind の中にあるので提出されません．" +
@@ -1384,15 +1626,9 @@ function Get-SubmissionCheck {
             $moveOut += [pscustomobject]@{ Item = $d; Text = ('「{0}」（{1}，約 {2:N1} MB）' -f $d.Name, $kind, $mb) }
         }
 
-        # --- 関係ないもの → まとめて回答用フォルダの外へ ---------------------------
-        foreach ($u in $unrelated) {
-            $moveOut += [pscustomobject]@{ Item = $u; Text = "「$($u.Name)」" }
-        }
-        if ($moveOut.Count -gt 0) {
-            Add-Issue 'WARN' ("提出に要らないものが入っています：" + (@($moveOut | ForEach-Object { $_.Text }) -join '，') +
-                "（提出するのは 解答ファイル と ZIP だけ）") `
-                ([pscustomobject]@{ Kind = 'move-out'; Sources = @($moveOut | ForEach-Object { $_.Item.FullName }); Target = $outDir
-                    Label = "これらを回答用フォルダの外の「$(Split-Path -Leaf $outDir)」フォルダへ移す（消さない）" })
+        $excluded = @($moveOut | ForEach-Object { $_.Text }) + @($unrelated | ForEach-Object { "「$($_.Name)」" })
+        if ($excluded.Count -gt 0) {
+            Add-Issue 'INFO' ("USB への提出に含めないもの：" + ($excluded -join '，'))
         }
 
         # --- 解答ファイルそのもの -----------------------------------------------------
@@ -1414,28 +1650,7 @@ function Get-SubmissionCheck {
             Add-Issue 'WARN' "同じ問題に $(@($g.Group | ForEach-Object { $_.Name }) -join ' と ') があります（どちらを採点するか分からなくなります）"
         }
 
-        # --- 回答用フォルダの外：入れ忘れ・新しい版 -----------------------------------
-        try {
-            $strays = @(Find-StrayAnswerFiles -StudentId $StudentId -MonthDay $MonthDay -AnswerDir $AnswerDir |
-                Where-Object { -not (Test-IsUnderPath $_.File.FullName $outDir) })
-            foreach ($g in ($strays | Group-Object { $_.File.Name.ToLowerInvariant() })) {
-                $newest = $g.Group | Sort-Object { $_.File.LastWriteTime } -Descending | Select-Object -First 1
-                $f = $newest.File
-                $key = $f.Name.ToLowerInvariant()
-                if ($newest.Kind -eq 'missing') {
-                    if ($planned.ContainsKey($key)) { continue }
-                    $planned[$key] = $true
-                    Add-Issue $causeLevel "回答用フォルダに入っていない解答ファイルが別の場所にあります：$($f.FullName)（$(Format-Time $f.LastWriteTime) 保存）" `
-                        ([pscustomobject]@{ Kind = 'copy'; Source = $f.FullName; Target = (Join-Path $AnswerDir $f.Name); Label = "$($f.Name) を回答用フォルダへコピー" })
-                } else {
-                    Add-Issue 'WARN' ("回答用フォルダの $($f.Name)（$(Format-Time $newest.InAnswer.LastWriteTime) 保存）より新しい版が別の場所にあります：" +
-                        "$($f.FullName)（$(Format-Time $f.LastWriteTime) 保存）") `
-                        ([pscustomobject]@{ Kind = 'overwrite'; Source = $f.FullName; Target = $newest.InAnswer.FullName; Label = "回答用フォルダの $($f.Name) を，新しい版で上書き" })
-                }
-            }
-        } catch {
-            Write-Log "別の場所の検索に失敗: $($_.Exception.Message)"
-        }
+
     }
 
     return [pscustomobject]@{
@@ -1444,276 +1659,270 @@ function Get-SubmissionCheck {
     }
 }
 
-function Find-StrayAnswerFiles {
-    # 回答用フォルダの外にある「学籍番号_月日_*.拡張子」を探して，
-    # 回答用フォルダに無いもの／より新しいものを返す
-    param(
-        [string]$StudentId,
-        [string]$MonthDay,
-        [string]$AnswerDir
-    )
-
-    $roots = @(
-        [Environment]::GetFolderPath('Desktop'),
-        (Join-Path $env:USERPROFILE 'Desktop'),
-        (Get-DownloadsPath),
-        [Environment]::GetFolderPath('MyDocuments'),
-        (Join-Path $env:USERPROFILE 'source\repos')
-    ) | Where-Object { $_ } | Select-Object -Unique
-
-    $result = @()
-    $seen = @{}
-    foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-        foreach ($ext in $AnswerExts) {
-            $files = @(Get-ChildItem -LiteralPath $root -Recurse -Depth 4 -File -Force `
-                -Filter "${StudentId}_${MonthDay}_*$ext" -ErrorAction SilentlyContinue)
-            foreach ($f in $files) {
-                if ($seen.ContainsKey($f.FullName)) { continue }
-                $seen[$f.FullName] = $true
-                if (Test-SamePath (Split-Path -Parent $f.FullName) $AnswerDir) { continue }
-                if (Test-IsUnderPath $f.FullName $AnswerDir) { continue }
-                if ($f.Name -notmatch ('^' + $StudentId + '_' + $MonthDay + '_[0-9]{2}' + [regex]::Escape($ext) + '$')) { continue }
-
-                $inAnswer = Join-Path $AnswerDir $f.Name
-                if (-not (Test-Path -LiteralPath $inAnswer -PathType Leaf)) {
-                    $result += [pscustomobject]@{ Kind = 'missing'; File = $f; InAnswer = $null }
-                    continue
-                }
-                $target = Get-Item -LiteralPath $inAnswer -Force
-                if ($f.LastWriteTime -gt $target.LastWriteTime.AddSeconds(2)) {
-                    $same = $false
-                    try {
-                        $same = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash -eq
-                                (Get-FileHash -LiteralPath $inAnswer -Algorithm SHA256).Hash
-                    } catch {}
-                    if (-not $same) {
-                        $result += [pscustomobject]@{ Kind = 'newer'; File = $f; InAnswer = $target }
-                    }
-                }
-            }
-        }
-    }
-    $result
-}
-
 function Show-SubmissionCheck {
     param($Check)
     $ng = @($Check.Issues | Where-Object { $_.Level -eq 'NG' })
     $warn = @($Check.Issues | Where-Object { $_.Level -eq 'WARN' })
     $info = @($Check.Issues | Where-Object { $_.Level -eq 'INFO' })
 
+    # 赤＝直さないと提出できない  黄＝確認して，必要なら直す  緑＝問題なし
+    $number = { param($list) $i = 0; foreach ($it in $list) { $i++; "$i. $($it.Text)" } }
     if ($ng.Count -gt 0) {
-        Write-Host ''
-        Write-Host '  ■ このままだと回収ではじかれます（再提出になります）' -ForegroundColor Red
-        $i = 1
-        foreach ($it in $ng) {
-            Write-Host "    $i. $($it.Text)" -ForegroundColor Red
-            $i++
-        }
+        Write-CaptureCallout -Tone Error -Title "提出前に直す項目（$($ng.Count) 件）" -Lines @(& $number $ng)
     }
     if ($warn.Count -gt 0) {
-        Write-Host ''
-        Write-Host '  ■ 注意（確認してください）' -ForegroundColor Yellow
-        $i = 1
-        foreach ($it in $warn) {
-            Write-Host "    $i. $($it.Text)" -ForegroundColor Yellow
-            $i++
-        }
-    }
-    foreach ($it in $info) {
-        Write-Host "  ・$($it.Text)" -ForegroundColor DarkGray
+        Write-CaptureCallout -Tone Warning -Title "確認してほしい注意（$($warn.Count) 件）" -Lines @(& $number $warn)
     }
     if ($ng.Count -eq 0 -and $warn.Count -eq 0) {
-        Write-Host ''
-        Write-Host '  ○ 回収ではじかれる項目は見つかりませんでした．' -ForegroundColor Green
+        Write-CaptureCallout -Tone Success -Title '回収ではじかれる項目は見つかりませんでした'
+    }
+    foreach ($it in $info) {
+        Write-Host "・$($it.Text)" -ForegroundColor DarkGray
     }
 }
 
 $script:DeclinedFixes = @{}
 $script:StudentName = ''
 
+function Read-SubmissionFixPrompt {
+    param([string]$Text, [string]$Apply = 'このように直す', [string]$Decline = 'この案を見送る',
+        [switch]$InputText, [switch]$Caution)
+
+    $kind = 'Choice'
+    if ($InputText) { $kind = 'Text' }
+    $choices = [ordered]@{ back = $Decline; edit = '自分で修正する' }
+    if ($script:ActiveWorkflow.latest) { $choices.keep = '再提出せずに退出する' }
+    $choices.apply = $Apply
+    $id = Start-CapturePrompt -Text $Text -Choices $choices -Primary 'apply' -Kind $kind -Caution:$Caution
+    return (Receive-CapturePrompt -Id $id)
+}
+
+function Open-SubmissionFolderForRepair {
+    param([string]$AnswerDir, [string]$SessionDir)
+    Set-CaptureStage -Title '自分で解答を修正する' -Description '開いた解答用フォルダで解答を直して保存し，エディタを閉じてから「再確認」を押してください．' -Step 2 -Guide '3-1'
+    Write-CaptureCallout -Tone Info -Title '解答ファイルの決まり' -Lines @(
+        '名前は「学籍番号8桁_月日4桁_問題番号2桁」（例 26238999_1203_01.py）．',
+        '解答用フォルダの直下（中のフォルダではなく，すぐ下）に置きます．',
+        '先頭の署名に提出日・学籍番号・氏名を書きます．'
+    )
+    try {
+        Open-CaptureAnswerFolder -Path $AnswerDir -SessionDir $SessionDir
+    } catch {
+        Write-CaptureCallout -Tone Warning -Lines @("フォルダを自動で開けませんでした．エクスプローラーで次のフォルダを開いてください：$AnswerDir")
+    }
+    $choices = [ordered]@{}
+    if ($script:ActiveWorkflow.latest) { $choices.keep = '再提出せずに退出する' }
+    $choices.recheck = '再確認'
+    if ((Read-CaptureChoice -Text '' -Choices $choices -Primary 'recheck') -eq 'keep') {
+        Exit-KeepingSubmission
+    }
+}
+
 function Invoke-SubmissionFixes {
-    # 直す案を1件ずつ見せて「このように直していいですか？」と聞き，Y なら直す．直した件数を返す
-    param([object[]]$Issues, [string]$StudentId, [string]$MonthDay, [string]$AnswerDir)
+    param([object[]]$Issues, [string]$StudentId, [string]$MonthDay, [string]$AnswerDir, [string]$SessionDir)
 
     $todo = @($Issues | Where-Object { $_.Fix -and -not $script:DeclinedFixes.ContainsKey($_.Fix.Label) })
-    $count = 0
-    $k = 0
-    foreach ($it in $todo) {
-        $k++
-        $fx = $it.Fix
-        $color = 'Yellow'
-        if ($it.Level -eq 'NG') { $color = 'Red' }
-
-        Write-Host ''
-        Write-Host "  ---- 直す案 $k / $($todo.Count) ----" -ForegroundColor Cyan
-        Write-Host "  $($it.Text)" -ForegroundColor $color
+    $appliedAny = $false
+    foreach ($issue in $todo) {
+        $fix = $issue.Fix
+        Set-CaptureStage -Title '解答の修正案' -Description '修正案でよければ「このように直す」を押してください．自分で直す場合は「自分で修正する」を押します．' -Step 2
+        if ($issue.Level -eq 'NG') {
+            Write-CaptureCallout -Tone Error -Title '直さないと提出できない項目' -Lines @($issue.Text)
+        } else {
+            Write-CaptureCallout -Tone Warning -Title '確認してほしい注意' -Lines @($issue.Text)
+        }
 
         $applied = $false
-        $asked = $false
         try {
-            if ($fx.Kind -eq 'rename' -or $fx.Kind -eq 'move' -or $fx.Kind -eq 'copy' -or $fx.Kind -eq 'overwrite') {
-                Write-Host "    → $($fx.Label)" -ForegroundColor White
-                $asked = $true
-                if (Read-YesNo '  このように直していいですか？ (Y: 直す / N: 直さない)') {
-                    if ($fx.Kind -ne 'overwrite' -and (Test-Path -LiteralPath $fx.Target)) {
-                        throw "$(Split-Path -Leaf $fx.Target) がすでにあります"
-                    }
-                    if ($fx.Kind -eq 'copy') {
-                        Copy-Item -LiteralPath $fx.Source -Destination $fx.Target -ErrorAction Stop
-                    } elseif ($fx.Kind -eq 'overwrite') {
-                        Copy-Item -LiteralPath $fx.Source -Destination $fx.Target -Force -ErrorAction Stop
-                    } else {
-                        Move-Item -LiteralPath $fx.Source -Destination $fx.Target -ErrorAction Stop
-                    }
-                    $applied = $true
-                }
-
-            } elseif ($fx.Kind -eq 'ask') {
-                $src = Get-Item -LiteralPath $fx.Source
-                Write-Host "    このファイルは何番の問題の解答ですか？" -ForegroundColor White
-                $num = ConvertTo-HalfWidth (Read-Host '    問題番号を入力して Enter（わからない・直さないなら そのまま Enter）')
-                if ($num -match '^[0-9]{1,2}$') {
-                    $newName = '{0}_{1}_{2:D2}{3}' -f $StudentId, $MonthDay, [int]$num, $src.Extension.ToLowerInvariant()
-                    $target = Join-Path $AnswerDir $newName
-                    Write-Host "    → $($src.Name)  を  $newName  に名前を変える" -ForegroundColor White
-                    $asked = $true
-                    if (Read-YesNo '  このように直していいですか？ (Y: 直す / N: 直さない)') {
-                        if (Test-Path -LiteralPath $target) { throw "$newName がすでにあります" }
-                        Move-Item -LiteralPath $src.FullName -Destination $target -ErrorAction Stop
-                        $applied = $true
+            $script:AnswerBackupKept = ''
+            $kind = $fix.Kind
+            $target = $fix.Target
+            $overwrite = $false
+            $name = ''
+            if ($kind -in @('ask','ask-copy','signature')) {
+                $typed = $null
+                if ($kind -eq 'signature') {
+                    if ($fix.Report.NeedName -and -not $script:StudentName) {
+                        $typed = Read-SubmissionFixPrompt -Text '署名に入れる氏名' -Apply 'この氏名を使う' -Decline '氏名は入力しない' -InputText
                     }
                 } else {
-                    $asked = $true
+                    $typed = Read-SubmissionFixPrompt -Text 'この解答の問題番号（1〜2桁）' -Apply 'この番号を使う' -InputText
                 }
-
-            } elseif ($fx.Kind -eq 'ask-copy') {
-                $src = Get-Item -LiteralPath $fx.Source
-                Write-Host "    （$($src.Name)：$(Format-Time $src.LastWriteTime) 保存，$([math]::Ceiling($src.Length / 1KB)) KB）" -ForegroundColor DarkGray
-                Write-Host '    これは何番の問題の解答ですか？' -ForegroundColor White
-                $num = ConvertTo-HalfWidth (Read-Host '    問題番号を入力して Enter（解答ではない・コピーしないなら そのまま Enter）')
-                $asked = $true
-                if ($num -match '^[0-9]{1,2}$') {
-                    $newName = '{0}_{1}_{2:D2}{3}' -f $StudentId, $MonthDay, [int]$num, $src.Extension.ToLowerInvariant()
+                if ($typed -and $typed.Value -eq 'keep') {
+                    Exit-KeepingSubmission
+                    return $true
+                }
+                if ($typed -and $typed.Value -eq 'edit') {
+                    $script:DeclinedFixes[$fix.Label] = $true
+                    Open-SubmissionFolderForRepair -AnswerDir $AnswerDir -SessionDir $SessionDir
+                    return $true
+                }
+                if ($kind -eq 'signature') {
+                    if ($typed -and $typed.Value -eq 'apply') { $script:StudentName = ([string]$typed.Text).Trim() }
+                    if ($fix.Report.NeedName) { $name = $script:StudentName }
+                } else {
+                    $number = ''
+                    if ($typed.Value -eq 'apply') { $number = ConvertTo-HalfWidth $typed.Text }
+                    if ($number -notmatch '^[0-9]{1,2}$') {
+                        $script:DeclinedFixes[$fix.Label] = $true
+                        continue
+                    }
+                    $src = Get-Item -LiteralPath $fix.Source
+                    $newName = '{0}_{1}_{2:D2}{3}' -f $StudentId, $MonthDay, [int]$number, $src.Extension.ToLowerInvariant()
                     $target = Join-Path $AnswerDir $newName
-                    if (Test-Path -LiteralPath $target) {
-                        Write-Host "    → 直下の $newName を，このファイルで上書きする" -ForegroundColor White
-                        if (Read-YesNo '  このように直していいですか？ (Y: 上書き / N: しない)') {
-                            Copy-Item -LiteralPath $src.FullName -Destination $target -Force -ErrorAction Stop
-                            $applied = $true
-                        }
+                    $kind = $(if ($kind -eq 'ask') { 'rename' } else { 'copy-numbered' })
+                }
+            }
+
+            $question = '表示された修正を適用しますか？'
+            $applyLabel = 'このように直す'
+            switch ($kind) {
+                'rename' {
+                    Write-Host "→ $(Split-Path -Leaf $fix.Source) を $(Split-Path -Leaf $target) に変更します．"
+                }
+                'copy-numbered' {
+                    $overwrite = Test-Path -LiteralPath $target
+                    if ($overwrite) {
+                        Write-Host "→ 直下の $newName を，選んだ解答で上書きします．"
+                        $question = '同じ名前のファイルを上書きしますか？'
+                        $applyLabel = '上書きする'
                     } else {
-                        Write-Host "    → $($src.Name) を  $newName  として直下にコピーする（元のファイルは残す）" -ForegroundColor White
-                        if (Read-YesNo '  このように直していいですか？ (Y: 直す / N: 直さない)') {
-                            Copy-Item -LiteralPath $src.FullName -Destination $target -ErrorAction Stop
-                            $applied = $true
-                        }
+                        Write-Host "→ $($src.Name) を $newName として直下にコピーします．"
                     }
                 }
-
-            } elseif ($fx.Kind -eq 'move-out') {
-                Write-Host "    → $($fx.Label)" -ForegroundColor White
-                Write-Host "      移す先: $($fx.Target)" -ForegroundColor DarkGray
-                $asked = $true
-                if (Read-YesNo '  このように直していいですか？ (Y: 移す / N: 移さない)') {
-                    if (-not (Test-Path -LiteralPath $fx.Target -PathType Container)) {
-                        New-Item -ItemType Directory -Path $fx.Target -Force -ErrorAction Stop | Out-Null
-                    }
-                    $failed = @()
-                    foreach ($srcPath in @($fx.Sources)) {
-                        try {
-                            $leaf = Split-Path -Leaf $srcPath
-                            $dest = Join-Path $fx.Target $leaf
-                            $n = 2
-                            while (Test-Path -LiteralPath $dest) {
-                                $dest = Join-Path $fx.Target ('{0} ({1}){2}' -f [System.IO.Path]::GetFileNameWithoutExtension($leaf), $n, [System.IO.Path]::GetExtension($leaf))
-                                $n++
-                            }
-                            Move-Item -LiteralPath $srcPath -Destination $dest -ErrorAction Stop
-                        } catch {
-                            $failed += (Split-Path -Leaf $srcPath)
-                        }
-                    }
-                    if ($failed.Count -gt 0) {
-                        Write-Host "    × 移せなかったもの: $($failed -join ', ')（Visual Studio やエディタで開いていると移せません．閉じてから Enter）" -ForegroundColor Red
-                    }
-                    if ($failed.Count -lt @($fx.Sources).Count) { $applied = $true }
+                'zip-extract' {
+                    Write-Host "→ $($fix.Label)"
+                    $question = 'ZIP から解答を取り出しますか？'
+                    $applyLabel = '解答を取り出す'
                 }
+                'signature' {
+                    # 修正案を作った時点の中身を覚えておき，適用の直前に変わっていないか確かめる．
+                    $planHash = Get-AnswerFileHash $fix.Source
+                    $plan = Get-HeaderFixPlan -Path $fix.Source -StudentId $StudentId -Report $fix.Report -Name $name -Defaults (Get-HeaderDefaults $AnswerDir)
+                    # 修正案を作るあいだに保存されていたら，その修正案は使わない（作成の前後で中身が同じことを確かめる）．
+                    if ((Get-AnswerFileHash $fix.Source) -ne $planHash) {
+                        throw "$(Split-Path -Leaf $fix.Source) は修正案を作っている間に変更されました．"
+                    }
+                    if ($plan.Changes.Count -gt 0) {
+                        Write-Host "→ $(Split-Path -Leaf $fix.Source) の署名を次のように変更します．"
+                        foreach ($change in $plan.Changes) { Write-Host $change }
+                    }
+                }
+                default { Write-Host "→ $($fix.Label)" }
+            }
+            if ($kind -eq 'signature' -and $plan.Changes.Count -eq 0) {
+                $script:DeclinedFixes[$fix.Label] = $true
+                continue
+            }
 
-            } elseif ($fx.Kind -eq 'zip-extract') {
-                Write-Host "    → $($fx.Label)（ZIP はそのまま残す）" -ForegroundColor White
-                $asked = $true
-                if (Read-YesNo '  このように直していいですか？ (Y: 取り出す / N: しない)') {
+            $choice = Read-SubmissionFixPrompt -Text $question -Apply $applyLabel -Caution:$overwrite
+            if ($choice.Value -eq 'keep') {
+                Exit-KeepingSubmission
+                return $true
+            }
+            if ($choice.Value -ne 'apply') {
+                $script:DeclinedFixes[$fix.Label] = $true
+                if ($choice.Value -eq 'edit') {
+                    Open-SubmissionFolderForRepair -AnswerDir $AnswerDir -SessionDir $SessionDir
+                    return $true
+                }
+                continue
+            }
+
+            if ($kind -in @('rename','copy','copy-numbered','ipynb-convert') -and
+                -not $overwrite -and (Test-Path -LiteralPath $target)) {
+                throw "$(Split-Path -Leaf $target) がすでにあります．"
+            }
+
+            $applied = $true
+            switch ($kind) {
+                'rename' {
+                    Move-Item -LiteralPath $fix.Source -Destination $target -ErrorAction Stop
+                }
+                { $_ -in @('copy','copy-numbered') } {
+                    Copy-Item -LiteralPath $fix.Source -Destination $target -Force:$overwrite -ErrorAction Stop
+                }
+                'zip-extract' {
                     Add-Type -AssemblyName System.IO.Compression.FileSystem
-                    $za = [System.IO.Compression.ZipFile]::OpenRead($fx.Source)
+                    $archive = [IO.Compression.ZipFile]::OpenRead($fix.Source)
+                    $applied = $false
                     try {
-                        foreach ($entryName in @($fx.Entries)) {
-                            $entry = $za.GetEntry($entryName)
+                        foreach ($entryName in @($fix.Entries)) {
+                            $entry = $archive.GetEntry($entryName)
                             if (-not $entry) { continue }
-                            $dest = Join-Path $fx.Target $entry.Name
-                            if (Test-Path -LiteralPath $dest) {
-                                Write-Host "      $($entry.Name) はすでにあるので取り出しませんでした" -ForegroundColor DarkGray
+                            $destination = Join-Path $target $entry.Name
+                            if (Test-Path -LiteralPath $destination) {
+                                Write-Host "$($entry.Name) はすでにあります．" -ForegroundColor DarkGray
                                 continue
                             }
-                            [System.IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $dest, $false)
+                            # 途中で失敗しても，書きかけのファイルを解答として残さない．
+                            $partial = Join-Path $target ('.incoming_' + [guid]::NewGuid().ToString('N') + '.partial')
+                            try {
+                                [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $partial, $false)
+                                [IO.File]::Move($partial, $destination)
+                            } finally {
+                                try {
+                                    if ([IO.File]::Exists($partial)) { [IO.File]::Delete($partial) }
+                                } catch {
+                                    Write-Log "一時ファイルを削除できません: $partial / $($_.Exception.Message)"
+                                }
+                            }
                             $applied = $true
+                            $appliedAny = $true
                         }
-                    } finally { $za.Dispose() }
+                    } finally { $archive.Dispose() }
                 }
-
-            } elseif ($fx.Kind -eq 'ipynb-convert') {
-                Write-Host "    → $($fx.Label)" -ForegroundColor White
-                $asked = $true
-                if (Read-YesNo '  このように直していいですか？ (Y: 直す / N: 直さない)') {
-                    $nb = (Read-SourceText $fx.Source) | ConvertFrom-Json
-                    $parts = @()
-                    foreach ($cell in @($nb.cells)) {
-                        if ($cell.cell_type -ne 'code') { continue }
-                        $parts += ((@($cell.source) -join '').TrimEnd())
-                    }
-                    $text = ($parts -join "`r`n`r`n") + "`r`n"
-                    [System.IO.File]::WriteAllText($fx.Target, $text, (New-Object System.Text.UTF8Encoding($false)))
-                    $applied = $true
+                'ipynb-convert' {
+                    $notebook = (Read-SourceText $fix.Source) | ConvertFrom-Json
+                    $blocks = @(foreach ($cell in $notebook.cells) {
+                        if ($cell.cell_type -eq 'code') { (@($cell.source) -join '').TrimEnd() }
+                    })
+                    $newline = [Environment]::NewLine
+                    $text = ($blocks -join ($newline + $newline)) + $newline
+                    Save-AnswerFileSafely -Path $target -Text $text -Encoding ([Text.UTF8Encoding]::new($false)) -CreateOnly
                 }
-
-            } elseif ($fx.Kind -eq 'signature') {
-                $name = ''
-                if ($fx.Report.NeedName) {
-                    if (-not $script:StudentName) {
-                        $typed = (Read-Host '    署名に入れる氏名を入力して Enter（入れないなら そのまま Enter）').Trim()
-                        if ($typed) { $script:StudentName = $typed }
-                    }
-                    $name = $script:StudentName
+                'signature' {
+                    Write-TextFileLike -Path $fix.Source -Text $plan.Text -Info $plan.Info -ExpectedSha256 $planHash
                 }
-                $plan = Get-HeaderFixPlan -Path $fx.Source -StudentId $StudentId -Report $fx.Report `
-                    -Name $name -Defaults (Get-HeaderDefaults $AnswerDir)
-                $asked = $true
-                if ($plan.Changes.Count -gt 0) {
-                    Write-Host "    → $(Split-Path -Leaf $fx.Source) の先頭を次のように変えます（ほかの行は変えません）" -ForegroundColor White
-                    foreach ($c in $plan.Changes) { Write-Host "    $c" -ForegroundColor White }
-                    if (Read-YesNo '  このように直していいですか？ (Y: 直す / N: 直さない)') {
-                        Write-TextFileLike -Path $fx.Source -Text $plan.Text -Info $plan.Info
-                        $applied = $true
-                    }
-                }
+                default { throw 'この修正案は適用できません．' }
             }
-
             if ($applied) {
-                Write-Host '    ○ 直しました' -ForegroundColor Green
-                Write-Log "修正: $($fx.Label)"
-                $count++
-            } elseif ($asked) {
-                $script:DeclinedFixes[$fx.Label] = $true
-                Write-Host '    － 直さずにそのままにしました' -ForegroundColor DarkGray
+                $appliedAny = $true
+                Write-Log "修正: $($fix.Label)"
+            } else {
+                $script:DeclinedFixes[$fix.Label] = $true
             }
         } catch {
-            $script:DeclinedFixes[$fx.Label] = $true
-            Write-Host "    × 直せませんでした（$($_.Exception.Message)）" -ForegroundColor Red
-            Write-Log "修正失敗: $($fx.Label) / $($_.Exception.Message)"
+            $script:DeclinedFixes[$fix.Label] = $true
+            Write-Log "修正失敗: $($fix.Label) / $($_.Exception.Message)"
+            if ($script:AnswerBackupKept) {
+                # 置き換えの途中で止まり，控えを残した．解答の中身が確かでないので，提出には進ませない．
+                Stop-WithError -Title '自動修正が途中で止まりました' -Guide '4-6' `
+                    -Detail @($_.Exception.Message, "残した控え: $script:AnswerBackupKept", "対象: $($fix.Source)") `
+                    -Hint @(
+                        '解答の控えを残しています（場所は「TA・教員向けの詳細」の「残した控え」）．TA と解答ファイルの中身を確認してください．',
+                        'TA は提出する版を決めて解答ファイルに反映し，解答用フォルダに控えがあれば外に移し，記録フォルダに needs_ta_review.txt があれば消してから（両方あれば両方），2_submit.bat を開き直してください．'
+                    )
+            } elseif ($kind -eq 'zip-extract' -and $applied) {
+                Write-CaptureCallout -Tone Warning -Title 'ZIP からの取り出しが途中で止まりました' -Lines @(
+                    '一部のファイルは解答用フォルダに取り出しました．',
+                    '次の「提出前の確認」で，解答用フォルダの中身を確かめてください．'
+                )
+            } else {
+                Write-CaptureCallout -Tone Warning -Title '自動では修正できませんでした' -Lines @(
+                    '自動修正は行っていません．次の「提出前の確認」で解答ファイルの中身を確かめてください．',
+                    'ファイルを開いているアプリを閉じてから「提出前の確認に戻る」を押すか，「解答用フォルダを開く」から自分で直してください．'
+                )
+            }
+            Write-CaptureDetail "原因: $($_.Exception.Message)"
+            [void](Read-CaptureChoice -Text '' -Choices ([ordered]@{ next = '提出前の確認に戻る' }) -Primary 'next')
+            # 失敗の途中で解答が変わっている（学生の保存の割り込み・一部の取り出しなど）ことがあるので，
+            # 残りの修正案も含めて，必ず検査し直した結果から選び直す．
+            # この修正案は見送り扱いにしたので，同じ失敗をくり返すことはない．
+            return $true
         }
     }
-    return $count
+    return $appliedAny
 }
 
 function Write-FolderContents {
@@ -1732,7 +1941,11 @@ function Write-FolderContents {
         } elseif ($it.Extension -ieq '.zip') {
             Write-Host "${Indent}$($it.Name)   ← ZIP" -ForegroundColor Green
         } elseif (Test-IsAnswerExt $it.Extension) {
-            Write-Host "${Indent}$($it.Name)   （$(Format-Time $it.LastWriteTime) 保存）" -ForegroundColor White
+            if ($it.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                Write-Host "${Indent}$($it.Name)（リンク）" -ForegroundColor Yellow
+            } else {
+                Write-CaptureSourcePreview -Name "$($it.Name)　（$(Format-Time $it.LastWriteTime) 保存）" -Path $it.FullName
+            }
         } else {
             Write-Host "${Indent}$($it.Name)" -ForegroundColor Gray
         }
@@ -1784,6 +1997,17 @@ function Get-UsbDrives {
     $list
 }
 
+function Get-UsbPayloadFiles {
+    param([string]$AnswerDir)
+    $folderName = Split-Path -Leaf $AnswerDir
+    $zipPattern = '^' + [regex]::Escape($folderName) + '_[0-9]{6}\.zip$'
+    Get-ChildItem -LiteralPath $AnswerDir -File -Force -ErrorAction Stop |
+        Where-Object {
+            -not (Test-IsOsJunk $_.Name $false) -and
+            ((Test-IsAnswerExt $_.Extension) -or $_.Name -match $zipPattern)
+        }
+}
+
 function Copy-AnswerFolderToUsb {
     param([string]$AnswerDir, [string]$UsbRoot)
 
@@ -1793,32 +2017,18 @@ function Copy-AnswerFolderToUsb {
         throw "USB にすでに $name があります．"
     }
 
-    $srcRoot = (Normalize-Path $AnswerDir)
-    $srcFiles = @(Get-ChildItem -LiteralPath $AnswerDir -File -Recurse -Force |
-        Where-Object { $_.Name -notlike '.incoming_*' -and $_.Name -notlike '.wtest_*' })
-
+    $srcFiles = @(Get-UsbPayloadFiles -AnswerDir $AnswerDir)
     New-Item -ItemType Directory -Path $dest -ErrorAction Stop | Out-Null
-    foreach ($f in $srcFiles) {
-        $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\')
-        $to = Join-Path $dest $rel
-        $toDir = Split-Path -Parent $to
-        if (-not (Test-Path -LiteralPath $toDir -PathType Container)) {
-            New-Item -ItemType Directory -Path $toDir -Force -ErrorAction Stop | Out-Null
-        }
-        Copy-Item -LiteralPath $f.FullName -Destination $to -Force -ErrorAction Stop
+    foreach ($file in $srcFiles) {
+        Copy-Item -LiteralPath $file.FullName -Destination (Join-Path $dest $file.Name) -ErrorAction Stop
     }
 
-    # コピー結果をすべて照合する
-    foreach ($f in $srcFiles) {
-        $rel = $f.FullName.Substring($srcRoot.Length).TrimStart('\')
-        $to = Join-Path $dest $rel
-        if (-not (Test-Path -LiteralPath $to -PathType Leaf)) {
-            throw "USB に $rel がありません．"
-        }
-        $h1 = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash
-        $h2 = (Get-FileHash -LiteralPath $to -Algorithm SHA256).Hash
-        if ($h1 -ne $h2) {
-            throw "USB の $rel が元のファイルと一致しません．"
+    foreach ($file in $srcFiles) {
+        $copiedPath = Join-Path $dest $file.Name
+        $sourceHash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash
+        $copiedHash = (Get-FileHash -LiteralPath $copiedPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        if ($sourceHash -ne $copiedHash) {
+            throw "USB の $($file.Name) が元のファイルと一致しません．"
         }
     }
 
@@ -1841,16 +2051,15 @@ function Show-ManualUsbGuide {
     Write-Host '==================================================' -ForegroundColor Cyan
     Write-Host '  自分で USB にコピーする方法' -ForegroundColor Cyan
     Write-Host '==================================================' -ForegroundColor Cyan
-    Write-Host '  いま開いたウィンドウで ' -NoNewline
-    Write-Host '青く選ばれているフォルダ' -ForegroundColor Black -BackgroundColor Yellow -NoNewline
-    Write-Host ' を，'
-    Write-Host '  そのまま USB メモリにドラッグしてください．'
-    Write-Host "     フォルダ名： $FolderName" -ForegroundColor Yellow
-    Write-Host ''
-    Write-Host '  × 中身だけ・ZIP だけ・解答ファイルだけをコピーする（USB の直下にファイルを置くとはじかれます）' -ForegroundColor Red
+    Write-Host "  USB の直下に $FolderName フォルダを作ってください．" -ForegroundColor Yellow
+    Write-Host '  PC の解答用フォルダから，次のファイルだけをそこへコピーしてください．'
+    foreach ($file in @(Get-UsbPayloadFiles -AnswerDir $AnswerDir)) {
+        Write-Host "     $($file.Name)" -ForegroundColor Cyan
+    }
+    Write-Host '  ファイルを USB の直下に置くと回収ではじかれます．' -ForegroundColor Red
     Write-Host '  × フォルダを自分で ZIP 圧縮する・名前を変える' -ForegroundColor Red
     Write-Host ''
-    Write-Host '  コピーが終わったら，この画面に戻って Enter キー → USB の確認と取り外しをします．' -ForegroundColor Cyan
+    Write-Host 'コピーが終わったら「コピーした USB を確認」を押してください．' -ForegroundColor Cyan
 }
 
 function Test-UsbSubmission {
@@ -1880,7 +2089,7 @@ function Test-UsbSubmission {
     $todayStr = $FolderName.Substring(9)
     $rebuild = [pscustomobject]@{
         Kind = 'usb-rebuild'; Source = $AnswerDir; Target = $dest
-        Label = "USB の $FolderName を消して，回答用フォルダから作り直す"
+        Label = "USB の $FolderName を消して，解答用フォルダから作り直す"
     }
 
     # USB の直下
@@ -1922,10 +2131,17 @@ function Test-UsbSubmission {
         Add-UsbProblem 'NG' "USB の $FolderName の ZIP の名前が違います（$($zips[0].Name)）" $rebuild
     }
 
-    # 回答用フォルダとの違い（コピーし損ね・古いものをコピーした）
+    if ($okZip.Count -eq 1) {
+        try {
+            Assert-CaptureAnswerInventory -ZipPath $okZip[0].FullName -AnswerDir $dest
+        } catch {
+            Add-UsbProblem 'NG' "USB の ZIP と解答を照合できません：$($_.Exception.Message)" $rebuild
+        }
+    }
+
+    # 解答用フォルダとの違い（コピーし損ね・古いものをコピーした）
     $srcRoot = Normalize-Path $AnswerDir
-    $srcFiles = @(Get-ChildItem -LiteralPath $AnswerDir -File -Recurse -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -notlike '.incoming_*' -and $_.Name -notlike '.wtest_*' -and -not (Test-IsOsJunk $_.Name $false) })
+    $srcFiles = @(Get-UsbPayloadFiles -AnswerDir $AnswerDir)
     $dstRoot = Normalize-Path $dest
     $dstFiles = @(Get-ChildItem -LiteralPath $dest -File -Recurse -Force -ErrorAction SilentlyContinue |
         Where-Object { -not (Test-IsOsJunk $_.Name $false) })
@@ -1948,7 +2164,7 @@ function Test-UsbSubmission {
         if (-not $srcMap.ContainsKey($rel)) { $diff += "USB にだけある: $($dstMap[$rel].Name)" }
     }
     if ($diff.Count -gt 0 -and @($problems | Where-Object { $_.Fix -eq $rebuild }).Count -eq 0) {
-        Add-UsbProblem 'NG' "USB の $FolderName が回答用フォルダと違います（$(@($diff | Select-Object -First 4) -join ' ／ ')）" $rebuild
+        Add-UsbProblem 'NG' "USB の $FolderName が解答用フォルダと違います（$(@($diff | Select-Object -First 4) -join ' ／ ')）" $rebuild
     }
 
     $state = 'ok'
@@ -1988,110 +2204,464 @@ function Invoke-UsbEject {
     return $false
 }
 
+function Get-CaptureAnswerInventory {
+    param([string]$AnswerDir)
+    foreach ($file in @(Get-AnswerFiles $AnswerDir)) {
+        if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw "リンクは解答として提出できません: $($file.Name)"
+        }
+        [pscustomobject]@{
+            name = $file.Name
+            sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToLowerInvariant()
+        }
+    }
+}
+
+function Assert-CaptureAnswerInventory {
+    param([string]$ZipPath, [string]$AnswerDir)
+    $manifest = Read-CaptureZipManifest $ZipPath
+    if (-not $manifest) { throw '撮影 ZIP に照合情報がありません．1_start.bat で再開し，提出用 ZIP を作り直してください．' }
+    if ($manifest.zip_name -cne (Split-Path -Leaf $ZipPath)) { throw '撮影 ZIP の名前が照合情報と一致しません．' }
+    $current = @(Get-CaptureAnswerInventory $AnswerDir)
+    if (@($manifest.answers).Count -ne $current.Count) { throw 'ZIP 作成後に解答ファイルが増減しました．' }
+    foreach ($file in $current) {
+        $matching = @($manifest.answers | Where-Object { $_.name -ceq $file.name -and $_.sha256 -ceq $file.sha256 })
+        if ($matching.Count -ne 1) { throw "ZIP 作成後に解答を変更しています: $($file.name)" }
+    }
+}
+
+function Add-CaptureImageToArchive {
+    param($Archive, [IO.FileInfo]$File)
+    $sourceStream = [IO.File]::OpenRead($File.FullName)
+    try {
+        if ($sourceStream.Length -lt 4) { throw "撮影画像が空か不完全です: $($File.Name)" }
+        $entry = $Archive.CreateEntry($File.Name, [IO.Compression.CompressionLevel]::NoCompression)
+        $output = $entry.Open()
+        try {
+            $hash = [Security.Cryptography.SHA256]::Create()
+            try {
+                $buffer = New-Object byte[] 65536
+                while (($read = $sourceStream.Read($buffer, 0, $buffer.Length)) -gt 0) {
+                    $output.Write($buffer, 0, $read)
+                    [void]$hash.TransformBlock($buffer, 0, $read, $buffer, 0)
+                }
+                [void]$hash.TransformFinalBlock($buffer, 0, 0)
+                $checksum = [BitConverter]::ToString($hash.Hash).Replace('-', '').ToLowerInvariant()
+                [pscustomobject]@{ name = $File.Name; sha256 = $checksum }
+            } finally {
+                $hash.Dispose()
+            }
+        } finally {
+            $output.Dispose()
+        }
+    } finally {
+        $sourceStream.Dispose()
+    }
+}
+
+function New-CaptureSnapshotArchive {
+    param(
+        [string]$ZipPath, [string]$SessionDir, [string]$StudentId, [string]$ExamDate,
+        [IO.FileInfo[]]$Images, [object[]]$Answers, [string]$CaptureVersion
+    )
+    Add-Type -AssemblyName System.IO.Compression -ErrorAction Stop
+    Add-Type -AssemblyName System.IO.Compression.FileSystem -ErrorAction Stop
+    $exam = Read-CaptureExam (Join-Path $SessionDir 'capture_exam_session.json')
+    $archive = [IO.Compression.ZipFile]::Open($ZipPath, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $inventory = @(foreach ($image in $Images) { Add-CaptureImageToArchive -Archive $archive -File $image })
+        # 撮影中に更新される PID・警告フラグや途中の JPEG は入れず，診断記録の写しを入れる．
+        foreach ($name in @(
+            'student_id.txt', 'answer_dir.txt', 'answer_place.txt', 'start_log.txt', 'capture_error.log',
+            'network_warning.log', 'exam_policy_warning.log', 'folder_warning.log', 'answer_moved.log',
+            'network_warning_ack.txt'
+        )) {
+            $path = Join-Path $SessionDir $name
+            if (-not [IO.File]::Exists($path)) { continue }
+            try {
+                $share = [IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete
+                $logStream = [IO.File]::Open($path, [IO.FileMode]::Open, [IO.FileAccess]::Read, $share)
+            } catch {
+                Write-Log "ZIP に記録の写しを追加できませんでした: $name / $($_.Exception.Message)"
+                continue
+            }
+            try {
+                $entry = $archive.CreateEntry($name)
+                $output = $entry.Open()
+                try { $logStream.CopyTo($output) } finally { $output.Dispose() }
+            } finally {
+                $logStream.Dispose()
+            }
+        }
+        $manifest = [ordered]@{
+            version = 1
+            exam_id = [string]$exam.exam_id
+            exam_date = $ExamDate
+            challenge = [string]$exam.challenge
+            student_id = $StudentId
+            capture_version = $CaptureVersion
+            submit_version = $script:ScriptVersion
+            zip_name = Split-Path -Leaf $ZipPath
+            images = $inventory
+            answers = @($Answers)
+        }
+        $entry = $archive.CreateEntry('capture_manifest.json')
+        $writer = [IO.StreamWriter]::new($entry.Open(), [Text.UTF8Encoding]::new($false))
+        try { $writer.Write((ConvertTo-Json -InputObject $manifest -Depth 5 -Compress)) }
+        finally { $writer.Dispose() }
+    } finally {
+        $archive.Dispose()
+    }
+}
+
+function Complete-WorkflowUsbCopy {
+    param([string]$FolderName, [string]$ZipName)
+    if ($FolderName -ne $script:ActiveWorkflowFolder) { throw 'USB と試験の記録が一致しません．' }
+    $state = $script:ActiveWorkflow
+    if (-not $state.pending -or $state.pending.zip_name -cne $ZipName) {
+        throw 'USB と提出状態の対応を確認できません．'
+    }
+    if (Test-CaptureWarningPending $script:ActiveSessionDir) {
+        throw '試験中の警告が残っています．TA の解除後に USB の確認をやり直してください．'
+    }
+    $newState = [pscustomobject]@{ version = 1; latest = $state.pending; pending = $null; resubmission = $null }
+    Set-CaptureWorkflow -FolderName $FolderName -State $newState
+    $script:ActiveWorkflow = $newState
+}
+
+function Confirm-SessionExit {
+    param([string]$FolderName, [string]$SessionDir, [string]$AnswerDir, $Latest, [switch]$RetainPrevious)
+    if (-not $Latest) { return $false }
+
+    $title = '退出の確認'
+    if ($RetainPrevious) { $title = '前回の提出で退出する' }
+    $script:ShowUsbResult = $false
+    Set-CaptureStage -Title $title -Description '教室のスクリーンに自分の提出が表示されていることを確認してから，「退出を確定する」を押してください．' -Step 4 -Guide $(if ($RetainPrevious) { '4-4' } else { '3-5' })
+    Write-CaptureCallout -Tone Warning -Title '退出を確定すると元に戻せません' -Lines @(
+        '撮影が終了し，この日の試験は終わりです．',
+        'あとから解答を直したり再開したりするには，TA の許可が必要になります．'
+    )
+    if (-not (Read-CaptureConfirmation -Text '教室のスクリーンで自分の提出を確認しましたか？' -Confirm '退出を確定する' -Back '戻る' -Caution)) { return $false }
+    if ((Get-NowText 'yyyy_MM_dd') -ne $FolderName.Substring(9) -or (Test-CaptureWarningPending $SessionDir)) {
+        Stop-WithError -Title '日付または試験中の警告状態が変わりました．'
+    }
+
+    $verifiedArchive = [bool](Find-VerifiedWorkflowZip -FolderName $FolderName -AnswerDir $AnswerDir -Receipt $Latest)
+    Set-CaptureExitMarker -FolderName $FolderName -DeleteImages:$verifiedArchive
+    if ($RetainPrevious) {
+        Write-Log "再提出を取りやめて退出を確定: $FolderName / $($Latest.zip_name)"
+    } else {
+        Write-Log "退出確定: $FolderName / $($Latest.zip_name)"
+    }
+    if (-not $verifiedArchive) {
+        Write-Log '退出確定: 照合済み ZIP を PC 上で確認できなかったため，元画像を残す'
+    }
+
+    $live = Get-LiveCaptureStatus $SessionDir
+    if (-not $live -and $verifiedArchive) {
+        $sid = $FolderName.Substring(0, 8)
+        $pattern = '^' + $sid + '_[0-9]{3,}_[0-9]{6}\.jpg$|^\.capture_[a-f0-9]{32}\.partial$'
+        Get-ChildItem -LiteralPath $SessionDir -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -match $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+    for ($i = 0; $live -and $i -lt 20; $i++) {
+        Start-Sleep -Milliseconds 500
+        $live = Get-LiveCaptureStatus $SessionDir
+    }
+    $script:ExitUnconfirmed = [bool]$live
+    if ($live) {
+        Write-Log '退出確定: 10 秒待っても撮影の終了を確認できない'
+        Set-CaptureStage -Title '退出処理を確認してください' -Description '上部の撮影バーが消えない場合は，手を挙げて TA を呼んでください．' -Tone Warning -Action TA -Guide '4-6'
+    } else {
+        $script:CaptureStopped = $true
+        Set-CaptureStage -Title '今日の試験は終了です' -Description '静かに退出してください．お疲れさまでした．' -Tone Success -Guide 'none'
+        Write-CaptureCallout -Tone Success -Lines @('撮影は終了しました．', 'Wi-Fi は教室を出てからオンにしてください．')
+    }
+    if (-not $verifiedArchive) {
+        Write-CaptureCallout -Tone Info -Lines @('照合済みの ZIP を PC 上で確認できなかったため，撮影画像は PC に残しています．')
+    }
+    return $true
+}
+
+function Exit-KeepingSubmission {
+    if (Confirm-SessionExit -FolderName $script:ActiveWorkflowFolder -SessionDir $script:ActiveSessionDir -AnswerDir $script:ActiveAnswerDir -Latest $script:ActiveWorkflow.latest -RetainPrevious) {
+        # 撮影の終了を確認できないときは，TA が見るまで画面を残す．
+        Wait-CaptureClose -KeepForTa:$script:ExitUnconfirmed
+        exit 0
+    }
+}
+
+function Remove-PreviousSubmissionZips {
+    param([string]$FolderName, [string]$AnswerDir)
+    try {
+        Remove-CaptureResubmissionZips -FolderName $FolderName -AnswerDir $AnswerDir -State $script:ActiveWorkflow
+    } catch {
+        Stop-WithError -SelfFix -Guide '4-3' -Title '前回の提出 ZIP を片付けられませんでした' -Detail @($_.Exception.Message) -Hint @(
+            '解答用フォルダの ZIP を開いているウィンドウ（エクスプローラーや ZIP の中身の表示）を閉じてください．',
+            'この画面を閉じて，2_submit.bat をもう一度開いてください．',
+            '同じ表示がもう一度出たら，手を挙げて TA を呼んでください．'
+        )
+    }
+}
+
+function Read-AfterSubmissionAction {
+    param([string]$FolderName, [string]$SessionDir, [string]$AnswerDir)
+    while ($true) {
+        $state = $script:ActiveWorkflow
+        $choices = [ordered]@{}
+        $instruction = '教室のスクリーンで自分の提出を確認したら，「退出する」か「再提出に向けて再開する」を選んでください．'
+        $tones = @{ r = 'Normal'; e = 'Success' }
+        if ($state.latest) {
+            $choices.r = '再提出に向けて再開する'
+            $choices.e = $(if ($state.resubmission) { '再提出せずに退出する' } else { '退出する' })
+        } else {
+            $instruction = 'USB へのコピーが完了していません．手を挙げて TA を呼ぶか，提出用 ZIP を作り直してください．'
+            $choices.r = '提出用 ZIP を作り直す'
+            $tones.r = 'Primary'
+        }
+        if (-not $script:ShowUsbResult) {
+            if ($script:UsbResultView) {
+                # この画面で USB に提出した直後なら，取り外しの結果などの案内を出し直す．
+                Show-UsbResult
+            } else {
+                $tone = $(if ($state.latest) { 'Normal' } else { 'Warning' })
+                Set-CaptureStage -Title '提出した内容を確認する' -Description $instruction -Tone $tone -Step 4
+            }
+        }
+        $script:ShowUsbResult = $true
+        $choice = Read-CaptureChoice -Text $instruction -Choices $choices -Tones $tones -AllowTaShortcut:([bool]($state.pending -or $state.latest))
+        switch ($choice) {
+            'e' {
+                if (Confirm-SessionExit -FolderName $FolderName -SessionDir $SessionDir -AnswerDir $AnswerDir -Latest $state.latest -RetainPrevious:([bool]$state.resubmission)) {
+                    return 'exit'
+                }
+            }
+            'r' {
+                $script:ShowUsbResult = $false
+                if ($state.latest) {
+                    # USB で提出済み（回収あり）→ もう一度提出すると減点の対象になる．
+                    Set-CaptureStage -Title '再提出の準備を始めますか？' -Description '解答を直してもう一度提出する場合だけ進んでください．' -Tone Warning -Step 4 -Guide '4-3'
+                    Write-CaptureCallout -Tone Warning -Title '再提出すると減点されます' -Lines @(
+                        '2 回目以降の提出は 1 回につき 5% 減点されます．採点するのは最後の提出です．',
+                        '解答用フォルダから前回の提出 ZIP を片付け，撮影を続けます．',
+                        '解答を直して保存したら，2_submit.bat を開いて新しい空の USB で提出し直します．'
+                    )
+                    $question = '前回の提出 ZIP を片付けて，再提出の準備を始めますか？'
+                } else {
+                    # USB へのコピーが終わっていない ZIP の作り直し．提出回数には数えない．
+                    Set-CaptureStage -Title '提出用 ZIP を作り直しますか？' -Description 'USB へのコピーが終わっていないので，まだ提出は完了していません．' -Tone Warning -Step 4 -Guide '4-2'
+                    Write-CaptureCallout -Tone Info -Title '作り直しの流れ' -Lines @(
+                        '解答用フォルダから作成済みの提出 ZIP を片付け，撮影を続けます．',
+                        '解答を確認して保存したら，2_submit.bat を開いて「提出前の確認」からやり直します．'
+                    )
+                    $question = '作成済みの提出 ZIP を片付けて，作り直しの準備を始めますか？'
+                }
+                if (-not (Read-CaptureConfirmation -Text $question -Confirm '準備を始める' -Back '戻る')) { continue }
+
+                $live = Get-LiveCaptureStatus $SessionDir
+                if (-not $live -or $live.STATE -ne 'RUNNING' -or $live.SNAPSHOT -ne 'ATOMIC') {
+                    # ロックを解放してから，同じ画面で撮影の起動と TA 確認に進む．
+                    return 'start'
+                }
+                $script:ActiveWorkflow = Start-CaptureResubmission -FolderName $FolderName
+                Remove-PreviousSubmissionZips -FolderName $FolderName -AnswerDir $AnswerDir
+                Write-Log '再提出に向けて再開'
+                try {
+                    Open-CaptureAnswerFolder -Path $AnswerDir -SessionDir $SessionDir
+                } catch {
+                    Set-CaptureStage -Title '提出し直す準備ができました' -Description '解答を直して保存し，エディタを閉じてから 2_submit.bat を開いてください．' -Tone Success -Guide '4-3'
+                    Write-CaptureCallout -Tone Warning -Lines @("フォルダを自動で開けませんでした．エクスプローラーで次のフォルダを開いてください：$AnswerDir")
+                    Wait-CaptureClose
+                }
+                return 'resume'
+            }
+            'ta' {
+                $script:ShowUsbResult = $false
+                $selected = Read-SubmissionTaAction -Choices ([ordered]@{ copy = '作成済み ZIP を USB にコピー' })
+                if ($selected -ne 'copy') { continue }
+                $copyRecord = $state.pending
+                if (-not $copyRecord) { $copyRecord = $state.latest }
+                if ($copyRecord) {
+                    $path = Join-Path $AnswerDir $copyRecord.zip_name
+                    try {
+                        if (-not (Test-Path -LiteralPath $path -PathType Leaf) -or
+                            (Get-FileHash -LiteralPath $path -Algorithm SHA256 -ErrorAction Stop).Hash -ne $copyRecord.sha256) {
+                            throw '作成済み ZIP を照合できません．'
+                        }
+                        Assert-CaptureAnswerInventory -ZipPath $path -AnswerDir $AnswerDir
+                        return 'copy'
+                    } catch {
+                        Write-Log "TA: 作成済み ZIP の USB コピーを中止 / $($_.Exception.Message)"
+                        Write-CaptureCallout -Tone Warning -Title '作成済み ZIP は使えません' -Lines @(
+                            $_.Exception.Message,
+                            'ZIP を作り直す場合は，提出画面の「再提出に向けて再開する」（または「提出用 ZIP を作り直す」）を押してください．'
+                        )
+                        [void](Read-CaptureChoice -Text '' -Choices ([ordered]@{ back = '提出画面に戻る' }) -Primary 'back')
+                    }
+                }
+            }
+        }
+    }
+}
+
 function Complete-UsbSubmission {
     # 確認できた USB を取り出して，提出OK を出す
     param($Usb, [string]$FolderName, [string]$Dest, [string]$ZipName, [object[]]$Warnings = @())
 
+    Complete-WorkflowUsbCopy -FolderName $FolderName -ZipName $ZipName
+    $script:ZipCreatedNote = @()
+    $script:ZipCreatedDetail = ''
     $destAnswers = @(Get-AnswerFiles $Dest)
     Write-Log "USB 確認OK: $Dest （解答 $($destAnswers.Count) 件）"
+    $receiptSaved = $true
     if ($destAnswers.Count -gt 0) {
-        Save-SubmissionReceipt -FolderName $FolderName -ZipName $ZipName
+        $receiptSaved = Save-SubmissionReceipt -FolderName $FolderName -ZipName $ZipName
     }
 
-    foreach ($w in $Warnings) {
-        Write-Host "  [注意] $($w.Text)" -ForegroundColor Yellow
-    }
-
-    Write-Host '[処理中] USB を安全に取り外しています（まだ抜かないでください）...' -ForegroundColor Cyan
+    Set-CaptureStage -Title 'USB を安全に取り外しています' -Description '完了するまで USB を抜かないでください．'
     $ejected = Invoke-UsbEject -Root $Usb.Root
     Write-Log "USB 取り出し: $ejected"
 
-    Write-Host ''
-    Write-Host '==================================================' -ForegroundColor Green
+    # 結果の画面は控えておき，「再提出」や「退出」の確認から戻ったときにも同じ案内を出し直す．
+    $view = @{ Callouts = New-Object System.Collections.ArrayList }
     if ($destAnswers.Count -eq 0) {
-        Write-Host '  撮影 ZIP の USB コピーと確認が終わりました（解答0個・回収側では再提出）．' -ForegroundColor Yellow
+        $view.Stage = @{ Title = '撮影 ZIP を USB に保存しました'; Description = '解答は0個です．回収側で再提出と判定されます．'; Tone = 'Warning' }
+        if (-not $ejected) { $view.Stage.Action = 'TA' }
+    } elseif (-not $ejected) {
+        # コピーと確認は済んでいるが，USB を抜いてよい状態ではない．
+        $view.Stage = @{ Title = 'USB へのコピーと確認は終わりました'; Description = 'USB を自動で取り外せませんでした．USB は挿したまま，手を挙げて TA を呼んでください．'; Tone = 'Warning'; Action = 'TA' }
     } else {
-        Write-Host '   提出OK！ USB へのコピーと確認が終わりました   ' -ForegroundColor Black -BackgroundColor Green
+        $view.Stage = @{ Title = '提出OK！'; Description = 'USB へのコピーと中身の確認が終わりました．次の順に進めてください．'; Tone = 'Success' }
     }
-    Write-Host '==================================================' -ForegroundColor Green
-    Write-Host "  USB の中： $FolderName"
-    Write-Host "     ZIP 1個 ／ 解答ファイル $($destAnswers.Count)個" -ForegroundColor Cyan
-    Write-Host ''
+    if (-not $receiptSaved) {
+        [void]$view.Callouts.Add(@{ Tone = 'Warning'; Title = 'この PC の提出回数を記録できませんでした'; Lines = @('USB への提出はできています．TA に伝えてください．') })
+    }
     if ($ejected) {
-        Write-Host '  USB は安全に取り外せる状態です．' -ForegroundColor Green
-        Write-Host '  USB メモリを抜いて，手を挙げて TA に渡してください．' -ForegroundColor Yellow
+        [void]$view.Callouts.Add(@{ Tone = 'Success'; Title = 'USB は安全に取り外せる状態です'; Lines = @(
+            '1. USB メモリを抜いて，手を挙げて TA に渡してください．',
+            '2. 教室のスクリーンで自分の提出を確認してください．',
+            '3. 下のボタンで「退出する」か「再提出に向けて再開する」を選んでください．'
+        ) })
     } else {
-        Write-Host '  USB を自動で取り外せませんでした（USB を開いているウィンドウがあるなど）．' -ForegroundColor Yellow
-        Write-Host '  USB は挿したまま，手を挙げて TA を呼んでください．' -ForegroundColor Yellow
+        [void]$view.Callouts.Add(@{ Tone = 'Error'; Title = 'USB は挿したまま，手を挙げて TA を呼んでください'; Lines = @(
+            'USB を開いているウィンドウがあるなどの理由で，自動で取り外せませんでした．無理に抜かないでください．',
+            'TA が USB を取り外したら，教室のスクリーンで自分の提出を確認し，下のボタンで退出か再提出を選んでください．'
+        ) })
     }
+    if ($Warnings) { [void]$view.Callouts.Add(@{ Tone = 'Warning'; Title = '注意'; Lines = @($Warnings | ForEach-Object { $_.Text }) }) }
+    [void]$view.Callouts.Add(@{ Tone = 'Info'; Title = 'USB に入れたもの'; Lines = @("フォルダ $FolderName", "ZIP 1個 ／ 解答ファイル $($destAnswers.Count)個") })
+    $script:UsbResultView = $view
+    Show-UsbResult
+}
+
+function Show-UsbResult {
+    $view = $script:UsbResultView
+    $action = ''
+    if ($view.Stage.Action) { $action = $view.Stage.Action }
+    Set-CaptureStage -Title $view.Stage.Title -Description $view.Stage.Description -Tone $view.Stage.Tone -Step 4 -Action $action
+    foreach ($callout in $view.Callouts) {
+        Write-CaptureCallout -Tone $callout.Tone -Title $callout.Title -Lines $callout.Lines
+    }
+    $script:ShowUsbResult = $true
 }
 
 function Invoke-UsbStep {
     # 空の USB が挿されたら，自動でコピー → 確認 → 安全な取り外し まで行う
     param([string]$AnswerDir, [string]$FolderName, [string]$ZipName, [switch]$AllowTaOverride, [switch]$AllowEvidenceOnly)
 
+    Assert-CaptureAnswerInventory -ZipPath (Join-Path $AnswerDir $ZipName) -AnswerDir $AnswerDir
     # USB の交換・作り直しでは，PC 側の解答にあるエラーは直らない．
     $sid = $FolderName.Substring(0, 8)
     $monthDay = $FolderName.Substring(14, 2) + $FolderName.Substring(17, 2)
     $sourceCheck = Get-SubmissionCheck -AnswerDir $AnswerDir -StudentId $sid -MonthDay $monthDay -SaveDir '' -AllowTaOverride:$AllowTaOverride -AllowEvidenceOnly:$AllowEvidenceOnly
     $sourceErrors = @($sourceCheck.Issues | Where-Object { $_.Level -eq 'NG' })
     if ($sourceErrors.Count -gt 0) {
-        Stop-WithError -Title '回答用フォルダに直す必要がある項目があり，USB にコピーできません．' `
-            -Detail @($sourceErrors | ForEach-Object { $_.Text }) `
-            -Hint @('1_start.bat で撮影を再開し，再提出の手順で解答を直してください．')
+        Stop-WithError -Title '解答用フォルダに直す必要がある項目があり，USB にコピーできません' `
+            -Items @($sourceErrors | ForEach-Object { $_.Text }) `
+            -Hint @('TA と，1_start.bat で撮影を再開し，再提出の手順で解答を直してください．')
     }
 
     $answerRoot = ''
     try { $answerRoot = [System.IO.Path]::GetPathRoot($AnswerDir) } catch {}
 
-    # キー入力を待たずに USB を見張れるか（できなければ Enter で確認する方式）
-    $canPoll = $true
-    try { [void][Console]::KeyAvailable } catch { $canPoll = $false }
-
-    Write-Host ''
-    Write-Host '==================================================' -ForegroundColor Cyan
-    Write-Host '  つぎは USB メモリに提出します' -ForegroundColor Cyan
-    Write-Host '==================================================' -ForegroundColor Cyan
-    Write-Host '  1. 手を挙げて，TA から「空の USB メモリ」を受け取る'
-    Write-Host '  2. USB メモリを PC に挿す'
-    Write-Host '     → 自動でコピー・確認・取り外しまで行います（何も押さなくて大丈夫です）' -ForegroundColor Green
-    Write-Host ''
-    if ($canPoll) {
-        Write-Host '  （M キー: 自分でドラッグしてコピーする ／ Q キー: USB に入れずに終わる）' -ForegroundColor DarkGray
-        Write-Host '  USB を待っています...' -ForegroundColor Cyan
+    $showUsbWait = {
+        Set-CaptureStage -Title '空の USB を挿してください' -Description '手を挙げて TA から空の提出用 USB を受け取り，PC に挿してください．' -Step 3
+        if ($script:ZipCreatedNote) {
+            Write-CaptureCallout -Tone Success -Title '提出用 ZIP ができました' -Lines $script:ZipCreatedNote
+            if ($script:ZipCreatedDetail) { Write-CaptureDetail $script:ZipCreatedDetail }
+        }
+        Write-CaptureCallout -Tone Info -Lines @(
+            '挿すと，自動でコピー・確認・安全な取り外しまで行います．',
+            '「提出OK！」と表示されるまで USB を抜かないでください．'
+        )
     }
+    & $showUsbWait
 
     $lastSig = '(start)'
-    $manual = -not $canPoll
-
+    $manual = $false
+    $usbPrompt = ''
+    $usbChoices = [ordered]@{ cancel = 'USB に入れずに終わる'; manual = '自分でコピーする（TA と）' }
+    $manualChoices = [ordered]@{ cancel = 'USB に入れずに終わる'; check = 'コピーした USB を確認' }
+    $usbTones = @{ cancel = 'Warning'; manual = 'Quiet' }
+    if ($script:ActiveWorkflow.latest) {
+        $usbChoices.keep = '再提出せずに退出する'
+        $manualChoices.keep = '再提出せずに退出する'
+    }
     while ($true) {
-        # ---- 待つ（USB の変化 か キー） ----
         if ($manual) {
-            Write-Host ''
-            Write-Host '  （Q: USB に入れずに終わる）' -ForegroundColor DarkGray
-            $ans = (ConvertTo-HalfWidth (Read-Host '  USB を挿して（自分でコピーした場合はコピーが終わってから）Enter')).ToLowerInvariant()
-            if ($ans -eq 'q') { $key = 'q' } else { $key = '' }
+            $key = Read-CaptureChoice -Text 'USB へのコピーが終わったら押してください．' -Choices $manualChoices -Primary 'check' -Tones $usbTones
         } else {
+            if (-not $usbPrompt) {
+                $usbPrompt = Start-CapturePrompt -Text 'USB を待っています…' -Choices $usbChoices -Kind Monitor -Tones $usbTones
+            }
+            $response = Receive-CapturePrompt -Id $usbPrompt -TimeoutMilliseconds 0
             $key = ''
-            try {
-                while ([Console]::KeyAvailable) {
-                    $k = [Console]::ReadKey($true)
-                    if ($k.Key -eq [ConsoleKey]::M) { $key = 'm' }
-                    elseif ($k.Key -eq [ConsoleKey]::Q) { $key = 'q' }
-                }
-            } catch {}
+            if ($response) {
+                $key = $response.Value
+                $usbPrompt = ''
+            }
         }
 
-        if ($key -eq 'q') {
-            Write-Host ''
-            Write-Host '  USB に入れずに終わります．TA に提出する前に，USB に回答用フォルダが' -ForegroundColor Yellow
-            Write-Host "  フォルダごと（$FolderName）入っていることを必ず確かめてください．" -ForegroundColor Yellow
+        if ($key -eq 'keep') {
+            Exit-KeepingSubmission
+            if ($manual) { Show-ManualUsbGuide -AnswerDir $AnswerDir -FolderName $FolderName }
+            else {
+                & $showUsbWait
+                $lastSig = '(restart)'
+            }
+            continue
+        }
+        if ($key -eq 'cancel') {
+            # 押し間違いで提出が終わったと思い込まないよう，強めに確認する．
+            Set-CaptureStage -Title 'USB に入れずに終わりますか？' -Description 'まだ提出は完了していません．' -Tone Warning -Guide '4-2'
+            Write-CaptureCallout -Tone Warning -Title 'USB に入れないと提出になりません' -Lines @(
+                '提出用 ZIP は解答用フォルダにできています．',
+                'あとで USB に入れる場合は，2_submit.bat を開き直して TA を呼んでください．'
+            )
+            if (-not (Read-CaptureConfirmation -Text 'USB に入れずに，この画面を終わりますか？' -Confirm 'USB に入れずに終わる' -Back 'USB の提出に戻る' -Caution)) {
+                if ($manual) {
+                    Set-CaptureStage -Title 'USB へ自分でコピーする' -Description 'TA と一緒に，表示されたファイルをコピーしてください．' -Step 3
+                    Show-ManualUsbGuide -AnswerDir $AnswerDir -FolderName $FolderName
+                } else {
+                    & $showUsbWait
+                    $lastSig = '(restart)'
+                }
+                continue
+            }
+            Set-CaptureStage -Title 'USB へのコピーを中止しました' -Description 'まだ提出は完了していません．' -Tone Warning -Guide '4-2'
+            Write-CaptureCallout -Tone Warning -Lines @(
+                'TA に提出する前に，USB に解答用フォルダが',
+                "フォルダごと（$FolderName）入っていることを必ず確かめてください．"
+            )
             Write-Log 'USB: 確認せずに終了'
+            Wait-CaptureClose
             return $false
         }
-        if ($key -eq 'm' -and -not $manual) {
+        if ($key -eq 'manual' -and -not $manual) {
             # 自分でコピーする間は自動で触らない（コピー中に確認・作り直しをしないため）
             $manual = $true
+            Set-CaptureStage -Title 'USB へ自分でコピーする' -Description 'TA と一緒に，表示されたファイルをコピーしてください．' -Step 3
             Show-ManualUsbGuide -AnswerDir $AnswerDir -FolderName $FolderName
             Write-Log 'USB: 手動コピーを選択'
             continue
@@ -2119,11 +2689,13 @@ function Invoke-UsbStep {
             (Test-Path -LiteralPath (Join-Path $u.Root $FolderName) -PathType Container) -and
             @($u.Items | Where-Object { $_.Name -ne $FolderName }).Count -gt 0 })
         if ($mixed.Count -gt 0) {
+            if ($usbPrompt -and -not (Close-CapturePrompt -Id $usbPrompt)) { $lastSig = '(retry)'; continue }
+            $usbPrompt = ''
             foreach ($u in $mixed) {
                 Write-Host ''
                 Write-Host "  [!] USB（$($u.Letter)）には，あなたの $FolderName のほかに別のものも入っています．" -ForegroundColor Red
                 Write-Host '      他の人に解答が渡らないよう，空ではない USB は提出に使えません．' -ForegroundColor Red
-                if (Read-YesNo "  この USB に入っている，あなたの $FolderName を消しますか？ (Y: 消す / N: 消さない)") {
+                if (Read-CaptureConfirmation -Text "USB にある自分のフォルダ（$FolderName）を削除しますか？" -Confirm 'このフォルダを削除する' -Back '削除せず USB を交換する' -Caution) {
                     try {
                         Remove-Item -LiteralPath (Join-Path $u.Root $FolderName) -Recurse -Force -ErrorAction Stop
                         Write-Host '    ○ 消しました' -ForegroundColor Green
@@ -2134,7 +2706,6 @@ function Invoke-UsbStep {
                 }
             }
             Write-Host '  この USB を抜いて，TA に空の USB と交換してもらってください．挿し直せば自動で続きをします．' -ForegroundColor Yellow
-            $lastSig = '(mixed)'
             continue
         }
 
@@ -2145,10 +2716,12 @@ function Invoke-UsbStep {
             $warn = @($result.Problems | Where-Object { $_.Level -eq 'WARN' })
             $rebuild = @($result.Problems | Where-Object { $_.Fix -and $_.Fix.Kind -eq 'usb-rebuild' } | Select-Object -First 1)
 
-            if ($rebuild.Count -gt 0 -and $ng.Count -eq @($ng | Where-Object { $_.Fix -and $_.Fix.Kind -eq 'usb-rebuild' }).Count) {
-                # USB の提出フォルダが古い・壊れている → 回答用フォルダから自動で作り直す（このフォルダ以外は触らない）
-                Write-Host ''
-                Write-Host "  USB（$($result.Drive.Letter)）の $FolderName が回答用フォルダと違うので，作り直します．" -ForegroundColor Cyan
+            if (-not $manual -and $rebuild.Count -gt 0 -and $ng.Count -eq @($ng | Where-Object { $_.Fix -and $_.Fix.Kind -eq 'usb-rebuild' }).Count) {
+                # USB の提出フォルダが古い・壊れている → 解答用フォルダから自動で作り直す（このフォルダ以外は触らない）
+                if ($usbPrompt -and -not (Close-CapturePrompt -Id $usbPrompt)) { $lastSig = '(retry)'; continue }
+                $usbPrompt = ''
+                Set-CaptureStage -Title 'USB の内容を作り直しています' -Description '確認が終わるまで USB を抜かないでください．' -Step 3
+                Write-Host "  USB（$($result.Drive.Letter)）の $FolderName が解答用フォルダと違うので，作り直します．" -ForegroundColor Cyan
                 try {
                     Remove-Item -LiteralPath $rebuild[0].Fix.Target -Recurse -Force -ErrorAction Stop
                     Write-Host '[処理中] USB にコピーしています（抜かないでください）...' -ForegroundColor Cyan
@@ -2160,8 +2733,9 @@ function Invoke-UsbStep {
                     $ng = @($result.Problems | Where-Object { $_.Level -eq 'NG' })
                     $warn = @($result.Problems | Where-Object { $_.Level -eq 'WARN' })
                 } catch {
-                    Write-Host "  [!] 作り直せませんでした: $($_.Exception.Message)" -ForegroundColor Red
-                    Write-Host '      手を挙げて TA を呼び，USB を交換してもらってください（提出用ZIPは無事です）．' -ForegroundColor Yellow
+                    Set-CaptureStage -Title 'USB を交換してください' -Description '手を挙げて TA を呼び，USB を交換してもらってください．' -Tone Warning -Action TA -Step 3
+                    Write-CaptureCallout -Tone Info -Lines @('提出用 ZIP は無事です．新しい USB を挿せば，自動で続きをします．')
+                    Write-CaptureDetail "書き直せなかった理由: $($_.Exception.Message)"
                     Write-Log "USB 作り直し失敗: $($_.Exception.Message)"
                     continue
                 }
@@ -2173,6 +2747,8 @@ function Invoke-UsbStep {
                 continue
             }
             if ($result.State -eq 'ok') {
+                if ($usbPrompt -and -not (Close-CapturePrompt -Id $usbPrompt)) { $lastSig = '(retry)'; continue }
+                $usbPrompt = ''
                 Complete-UsbSubmission -Usb $result.Drive -FolderName $FolderName `
                     -Dest (Join-Path $result.Drive.Root $FolderName) -ZipName $ZipName -Warnings $warn
                 return $true
@@ -2186,13 +2762,12 @@ function Invoke-UsbStep {
             continue
         }
 
-        # ---- 提出フォルダがまだ無い → 空の USB に自動でコピー ----
-        if ($usbs.Count -eq 0) {
-            if ($manual) {
-                Write-Host '  [!] USB メモリが見つかりません．挿してから 5 秒ほど待って，もう一度 Enter．' -ForegroundColor Yellow
-            }
+        # 手動モードでは確認だけ行い，自動でコピーしない．
+        if ($manual) {
+            Write-Host "USB 内に $FolderName が見つかりません．フォルダを確認してから，もう一度ボタンを押してください．" -ForegroundColor Yellow
             continue
         }
+        if ($usbs.Count -eq 0) { continue }
 
         $empty = @($usbs | Where-Object { $_.IsEmpty })
         if ($empty.Count -eq 0) {
@@ -2212,7 +2787,7 @@ function Invoke-UsbStep {
         $usb = $empty[0]
         $needBytes = 0
         try {
-            $needBytes = (@(Get-ChildItem -LiteralPath $AnswerDir -File -Recurse -Force) |
+            $needBytes = (@(Get-UsbPayloadFiles -AnswerDir $AnswerDir) |
                 Measure-Object -Property Length -Sum).Sum
         } catch {}
         if ($needBytes -and $usb.Free -lt ($needBytes + 1MB)) {
@@ -2221,9 +2796,9 @@ function Invoke-UsbStep {
             continue
         }
 
-        Write-Host ''
-        Write-Host "  空の USB メモリ（$($usb.Letter)）を見つけました．自動でコピーします．" -ForegroundColor Green
-        Write-Host '[処理中] USB にコピーしています（抜かないでください）...' -ForegroundColor Cyan
+        if ($usbPrompt -and -not (Close-CapturePrompt -Id $usbPrompt)) { $lastSig = '(retry)'; continue }
+        $usbPrompt = ''
+        Set-CaptureStage -Title 'USB にコピーしています' -Description '確認と取り外しが完了するまで USB を抜かないでください．' -Step 3
         try {
             $dest = Copy-AnswerFolderToUsb -AnswerDir $AnswerDir -UsbRoot $usb.Root
             Write-Log "USB コピー成功: $dest"
@@ -2235,14 +2810,13 @@ function Invoke-UsbStep {
                     -Warnings @($check2.Problems | Where-Object { $_.Level -eq 'WARN' })
                 return $true
             }
-            Write-Host '  [!] コピーはしましたが，確認で問題が見つかりました．もう一度確認します...' -ForegroundColor Yellow
+            Set-CaptureStage -Title 'USB の内容を再確認しています' -Description '確認が終わるまで USB を抜かないでください．' -Tone Warning
             $lastSig = '(retry)'
         } catch {
             Write-Log "USB コピー失敗: $($_.Exception.Message)"
-            Write-Host ''
-            Write-Host "  [!] USB へのコピーに失敗しました: $($_.Exception.Message)" -ForegroundColor Red
-            Write-Host '      手を挙げて TA を呼び，USB を交換してもらってください（提出用ZIPは無事です）．' -ForegroundColor Yellow
-            Write-Host '      新しい USB を挿せば，自動で続きをします．' -ForegroundColor Yellow
+            Set-CaptureStage -Title 'USB を交換してください' -Description '手を挙げて TA を呼び，USB を交換してもらってください．' -Tone Warning -Action TA -Step 3
+            Write-CaptureCallout -Tone Info -Lines @('提出用 ZIP は無事です．新しい USB を挿せば，自動で続きをします．')
+            Write-CaptureDetail "コピーできなかった理由: $($_.Exception.Message)"
         }
     }
 }
@@ -2250,17 +2824,32 @@ function Invoke-UsbStep {
 # =========================================================
 # ここから本処理
 # =========================================================
+$workflowLock = $null
+$script:ActiveWorkflowFolder = ''
 try {
+    Set-CaptureFlow -Name Submit -Step 1
+    Set-CaptureLogWriter -Writer { param($message) Write-Log $message }
+    Import-Module (Join-Path $PSScriptRoot 'workflow.psm1') -ErrorAction Stop
+    try {
+        $workflowLock = Enter-CaptureWorkflow
+    } catch {
+        if ($_.Exception.Message -notlike '別の起動画面か提出画面が開いています*') { throw }
+        Stop-WithError -SelfFix -Title '試験システムの画面がすでに開いています' -Guide '4-5' `
+            -Detail @($_.Exception.Message) `
+            -Hint @(
+                'タスクバーにある「プロ概論実技試験用システム_Windows」の別の画面に切り替えて，そちらの操作を続けてください．',
+                'この画面は「閉じる」で閉じてかまいません．',
+                '別の画面が見つからないときは，手を挙げて TA を呼んでください．'
+            )
+    }
     Write-Log "===== submit.ps1 $script:ScriptVersion 開始 ====="
 
     $baseDir = Join-Path $env:LOCALAPPDATA 'Microsoft\CaptureSystem'
     $todayStr = Get-NowText 'yyyy_MM_dd'
-    $monthDay = Get-NowText 'MMdd'
+    $monthDay = $todayStr.Substring(5, 2) + $todayStr.Substring(8, 2)
     $secureCapturePath = Join-Path $baseDir 'system_core.ps1'
 
-    Write-Host "==================================================" -ForegroundColor Green
-    Write-Host "                    提出" -ForegroundColor Green
-    Write-Host "==================================================" -ForegroundColor Green
+    Set-CaptureStage -Title '提出の準備をしています' -Description '撮影データと解答用フォルダを確認しています．少し待ってください．'
 
     # -----------------------------------------------------
     # 当日のキャプチャデータを取得
@@ -2274,65 +2863,12 @@ try {
     }
 
     if ($sessionDirs.Count -eq 0) {
-        # すでに提出済み（キャプチャ停止済み）か，まだ 1_start.bat を実行していない
-        $submitted = @()
-        try {
-            foreach ($dir in @(Find-AnswerFolders -Roots @(Get-CandidateAnswerRoots) -NamePattern "^([0-9]{8})_($todayStr)$")) {
-                $sid = (Split-Path -Leaf $dir).Substring(0, 8)
-                $zips = @(Get-ChildItem -LiteralPath $dir -File -Force -Filter '*.zip' -ErrorAction SilentlyContinue |
-                    Where-Object { $_.Name -match ('^' + $sid + '_' + $todayStr + '_[0-9]{6}\.zip$') } |
-                    Sort-Object LastWriteTime -Descending)
-                if ($zips.Count -gt 0) {
-                    $submitted += [pscustomobject]@{ Dir = $dir; Sid = $sid; Zip = $zips[0] }
-                }
-            }
-        } catch {}
-
-        if ($submitted.Count -ne 1) {
-            Stop-WithError -Title "本日（$todayStr）のキャプチャが動いていません．" `
-                -Hint @('先に 1_start.bat を実行して，キャプチャを起動してください．',
-                        '（再提出のときも，まず 1_start.bat を実行してから 2_submit.bat です）')
-        }
-
         $script:CaptureStopped = $true
-        $s = $submitted[0]
-        $folderName = Split-Path -Leaf $s.Dir
-        Write-Host ''
-        Write-Host '==================================================' -ForegroundColor Yellow
-        Write-Host '  すでに提出用ZIPができています（キャプチャは止まっています）' -ForegroundColor Yellow
-        Write-Host '==================================================' -ForegroundColor Yellow
-        Write-Host "  学籍番号 $($s.Sid) ／ ZIP は $(Format-Time $s.Zip.LastWriteTime) に作成"
-        Write-Host "  場所： $(Get-PlaceLabel $s.Dir) の $folderName"
-        Write-FolderContents $s.Dir
-
-        while ($true) {
-            [void](Wait-ForEditorsToClose)
-            $changed = @(Get-AnswerFiles $s.Dir | Where-Object { $_.LastWriteTime -gt $s.Zip.LastWriteTime.AddSeconds(2) })
-            if ($changed.Count -gt 0) {
-                Write-Host ''
-                Write-Host '  [!] ZIP を作ったあとに，解答ファイルが変更されています：' -ForegroundColor Red
-                foreach ($c in $changed) {
-                    Write-Host "      $($c.Name)（$(Format-Time $c.LastWriteTime) 保存）" -ForegroundColor Red
-                }
-                Write-Host '      このままでは提出できません．再提出の手順で出し直してください．' -ForegroundColor Red
-                Write-ResubmitGuide
-                Write-Log "提出済みフォルダで ZIP 後の変更を検知: $($changed.Name -join ', ')"
-                exit 3
-            }
-
-            Write-ResubmitGuide
-            Write-Host ''
-            if (-not (Read-YesNo '  直さずに，USB へのコピーだけをやり直しますか？ (Y: コピーだけ / N: やめる)')) {
-                exit 3
-            }
-            if (Wait-ForEditorsToClose) { continue }
-
-            $retryEvidence = @(Get-AnswerFiles $s.Dir).Count -eq 0
-            if ($retryEvidence -and -not (Request-TaEvidenceSubmission)) { exit 3 }
-            [void](Invoke-UsbStep -AnswerDir $s.Dir -FolderName $folderName -ZipName $s.Zip.Name -AllowEvidenceOnly:$retryEvidence)
-            Write-Host ''
-            exit 0
-        }
+        $script:CaptureStateKnown = $true
+        Stop-WithError -SelfFix -Guide '1-1' -Title "今日（$todayStr）の撮影の記録が見つかりません" -Hint @(
+            'この画面を閉じて，先に 1_start.bat を開き，撮影を開始（または再開）してください．',
+            '撮影を始めていたのにこの表示が出たときは，手を挙げて TA を呼んでください．'
+        )
     }
 
     if ($sessionDirs.Count -gt 1) {
@@ -2355,27 +2891,45 @@ try {
     $studentId = $sessionDirs[0].Name.Substring(0, 8)
     $expectedName = "${studentId}_${todayStr}"
 
+    $script:ActiveWorkflowFolder = $expectedName
+    $script:ActiveSessionDir = $saveDir
+    try {
+        $historyDir = Get-WorkflowDirectory $expectedName
+        [void](New-Item -Path $historyDir -ItemType Directory -Force -ErrorAction Stop)
+        $script:SessionLog = Join-Path $historyDir 'submit_log.txt'
+        $script:FixBackupDir = Join-Path $historyDir 'fix_backups'
+        Write-Log "===== submit.ps1 $script:ScriptVersion （学生別の記録） ====="
+    } catch {
+        Write-Log "学生別の提出ログを用意できません: $($_.Exception.Message)"
+    }
+    $initialLive = Get-LiveCaptureStatus $saveDir
+    $script:CaptureStopped = -not $initialLive
+    # 撮影中（RUNNING）を確認できたとき，または撮影のプロセスを確認できないときだけ，エラー画面に撮影の状態を出す．
+    $script:CaptureStateKnown = (-not $initialLive) -or ($initialLive.STATE -eq 'RUNNING')
+    $script:ActiveWorkflow = Get-CaptureWorkflow $expectedName
+    if (Test-Path -LiteralPath (Get-CaptureExitMarker $expectedName) -PathType Leaf) {
+        Stop-WithError -Title '退出確定済みです．自分では再提出できません．' `
+            -Hint @('再開が必要な場合は TA と 1_start.bat を開いてください．')
+    }
+
     Write-Host "[確認] 学籍番号：$studentId" -ForegroundColor Cyan
     Write-Log "学籍番号: $studentId"
 
     # -----------------------------------------------------
     # ネットワーク警告状態を確認
     # -----------------------------------------------------
-    Assert-CaptureReadyForSubmission $saveDir
-    $sessionStatePath = Join-Path $saveDir 'session.dat'
-
-    if (Test-Path -LiteralPath $sessionStatePath -PathType Leaf) {
-        Stop-WithError -Title 'インターネット接続の警告状態です．' `
+    if (Test-CaptureWarningPending $saveDir) {
+        Stop-WithError -Title '試験中の警告状態です．' `
             -Hint @('TA による解除・確認が完了するまで提出できません．')
     }
 
     # -----------------------------------------------------
-    # start.ps1で決定した回答用フォルダを取得（動かされていたら探す）
+    # start.ps1で決定した解答用フォルダを取得（動かされていたら探す）
     # -----------------------------------------------------
     $answerPathFile = Join-Path $saveDir 'answer_dir.txt'
 
     if (-not (Test-Path -LiteralPath $answerPathFile -PathType Leaf)) {
-        Stop-WithError -Title '回答用フォルダの記録がありません．' `
+        Stop-WithError -Title '解答用フォルダの記録がありません．' `
             -Hint @('キャプチャデータは削除しません．')
     }
 
@@ -2384,7 +2938,7 @@ try {
 
     if ($problem -eq 'MISSING') {
         Write-Host ''
-        Write-Host '[確認] 回答用フォルダが元の場所にありません．探しています...' -ForegroundColor Yellow
+        Write-Host '[確認] 解答用フォルダが元の場所にありません．探しています...' -ForegroundColor Yellow
         Write-Host "  元の場所: $answerDir" -ForegroundColor DarkGray
 
         $exactPattern = '^' + [regex]::Escape($expectedName) + '$'
@@ -2402,14 +2956,14 @@ try {
             Write-Host '  次の場所で見つかりました：' -NoNewline
             Write-Host " $label " -ForegroundColor Black -BackgroundColor Yellow
             Write-Host "     $($found[0])" -ForegroundColor Yellow
-            if (-not (Read-YesNo '  このフォルダで提出しますか？ (Y: はい / N: いいえ)')) {
-                Stop-WithError -Title '回答用フォルダの場所を確認できませんでした．'
+            if (-not (Read-CaptureConfirmation -Text '見つかったフォルダの内容で提出しますか？' -Confirm 'このフォルダを使う' -Back '中止する')) {
+                Stop-WithError -Title '解答用フォルダの場所を確認できませんでした．'
             }
             try {
                 Add-Content -LiteralPath (Join-Path $saveDir 'answer_moved.log') `
                     -Value "$(Get-NowText 'yyyy-MM-dd HH:mm:ss') submit: $answerDir -> $($found[0])" -Encoding UTF8
             } catch {}
-            Write-Log "回答用フォルダの移動を検知: $answerDir -> $($found[0])"
+            Write-Log "解答用フォルダの移動を検知: $answerDir -> $($found[0])"
             $answerDir = $found[0]
             try {
                 Set-Content -LiteralPath $answerPathFile -Value $answerDir -Encoding UTF8
@@ -2417,471 +2971,498 @@ try {
             } catch {}
             $problem = ''
         } elseif ($found.Count -gt 1) {
-            Stop-WithError -Title '同じ名前の回答用フォルダが複数あります．' `
+            Stop-WithError -Title '同じ名前の解答用フォルダが複数あります．' `
                 -Detail @($found) `
                 -Hint @('どれを提出するか TA と確認します．自分では動かさないでください．')
         } else {
-            Stop-WithError -Title '回答用フォルダが見つかりません．' `
+            Stop-WithError -Title '解答用フォルダが見つかりません．' `
                 -Detail @("元の場所: $answerDir") `
                 -Hint @('自分で戻したり作り直したりせず，TA を呼んでください．')
         }
     } elseif ($problem) {
-        Stop-WithError -Title '回答用フォルダの場所を確認できません．' `
+        Stop-WithError -Title '解答用フォルダの場所を確認できません．' `
             -Detail @($problem, $answerDir) `
             -Hint @('別の場所にZIPを勝手に保存しません．')
     }
 
+    $script:ActiveAnswerDir = $answerDir
     $placeLabel = Get-PlaceLabel $answerDir
-    Write-Log "回答用フォルダ: $answerDir"
+    Write-Log "解答用フォルダ: $answerDir"
 
     # -----------------------------------------------------
     # 提出前チェック（まだキャプチャは止めない）
-    #   回収で「再提出」になる項目がなくなるまで，画面を閉じずにやり取りを続ける
+    #   USB の照合後は同じ画面で退出・再提出を選ぶ．
     # -----------------------------------------------------
-    $check = $null
-    $taOverride = $false
-    $evidenceOnly = $false
+    if ($script:ActiveWorkflow.resubmission -and $script:ActiveWorkflow.resubmission.old_zips) {
+        Assert-CaptureReadyForSubmission $saveDir
+        Remove-PreviousSubmissionZips -FolderName $expectedName -AnswerDir $answerDir
+    }
+
     while ($true) {
-        [void](Wait-ForEditorsToClose)
-        $check = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir $saveDir -Deep
-
-        Write-Host ''
-        Write-Host '==================================================' -ForegroundColor Cyan
-        Write-Host '  提出前の確認   （まだキャプチャは止めていません）' -ForegroundColor Cyan
-        Write-Host '==================================================' -ForegroundColor Cyan
-        Write-Host '  回答用フォルダ： ' -NoNewline
-        Write-Host " $placeLabel " -ForegroundColor Black -BackgroundColor Yellow -NoNewline
-        Write-Host " の $expectedName"
-        Write-Host '  いまの中身：'
-        Write-FolderContents $answerDir
-        Show-SubmissionCheck $check
-
-        # 1) 直せるものは1件ずつ「このように直していいですか？」と聞く
-        $pending = @($check.Issues | Where-Object { $_.Fix -and -not $script:DeclinedFixes.ContainsKey($_.Fix.Label) })
-        if ($pending.Count -gt 0) {
-            $fixed = Invoke-SubmissionFixes -Issues $pending -StudentId $studentId -MonthDay $monthDay -AnswerDir $answerDir
-            if ($fixed -gt 0) {
-                Write-Host ''
-                Write-Host '  直したので，もう一度確認します...' -ForegroundColor Cyan
+        if (Test-CaptureSubmissionMenu $script:ActiveWorkflow) {
+            $action = Read-AfterSubmissionAction -FolderName $expectedName -SessionDir $saveDir -AnswerDir $answerDir
+            if ($action -eq 'exit') { Wait-CaptureClose -KeepForTa:$script:ExitUnconfirmed; exit 0 }
+            if ($action -eq 'resume') { exit 4 } # 解答用フォルダを開いたので，バッチをそのまま閉じる．
+            if ($action -eq 'start') { exit 5 }  # 撮影が止まっている場合は起動処理に引き継ぐ．
+            if ($action -eq 'copy') {
+                $pending = $script:ActiveWorkflow.pending
+                if (-not $pending) { $pending = $script:ActiveWorkflow.latest }
+                $script:ActiveWorkflow.pending = $pending
+                Set-CaptureWorkflow -FolderName $expectedName -State $script:ActiveWorkflow
+                while (Wait-ForEditorsToClose) {}
+                if (-not (Invoke-UsbStep -AnswerDir $answerDir -FolderName $expectedName -ZipName $pending.zip_name `
+                    -AllowTaOverride:([bool]$pending.ta_override) -AllowEvidenceOnly:([bool]$pending.evidence_only))) { exit 0 }
                 continue
             }
         }
-
-        $ngItems = @($check.Issues | Where-Object { $_.Level -eq 'NG' })
-        Write-Host ''
-
-        if ($ngItems.Count -gt 0) {
-            # 2) まだはじかれる → 自分で直してもらい，Enter でもう一度確認（フォルダは O キーで開く）
-            Write-Host "  まだ回収ではじかれる項目が $($ngItems.Count) 件あります（上の赤い項目）．" -ForegroundColor Red
-            Write-Host '  直して保存し，エディタを閉じたら，' -ForegroundColor Yellow
-            Write-Host '  この画面に戻って Enter キー → もう一度確認します（キャプチャは続いています）．' -ForegroundColor Yellow
-            $menu = '  （O: 回答用フォルダを開く ／ F: 直す案をもう一度聞く ／ Q: 提出をやめる ／ T: 撮影 ZIP を提出（TA 承認）'
-            $usbCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir '' -AllowTaOverride
-            $canOverride = @($usbCheck.Issues | Where-Object { $_.Level -eq 'NG' }).Count -eq 0
-            if ($canOverride) { $menu += ' ／ S: TA の指示でこのまま提出' }
-            Write-Host ($menu + '）') -ForegroundColor DarkGray
-            $a = (ConvertTo-HalfWidth (Read-Host '  直したら Enter')).ToLowerInvariant()
-
-            if ($a -eq 'o') {
-                try {
-                    Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') `
-                        -ArgumentList ('"{0}"' -f $answerDir) -ErrorAction Stop
-                    Write-Host '  回答用フォルダを開きました．直して保存し，エディタを閉じたら，この画面に戻って Enter キー．' -ForegroundColor Green
-                } catch {
-                    Write-Host "  フォルダを開けませんでした．自分で開いてください： $answerDir" -ForegroundColor Yellow
-                }
-                [void](Read-Host '  直したら Enter')
-            } elseif ($a -eq 'q') {
-                if (Read-YesNo '  提出をやめますか？ キャプチャは続きます (Y: やめる / N: 続ける)') {
-                    Write-Log "提出前チェックで中止 (NG $($ngItems.Count) 件)"
-                    Write-Host ''
-                    Write-Host '  提出をやめました．キャプチャは続いています（止めていません）．' -ForegroundColor Green
-                    Write-Host '  直したら，もう一度 2_submit.bat を実行してください（1_start.bat は不要）．' -ForegroundColor Green
-                    exit 2
-                }
-            } elseif ($a -eq 't') {
-                if (Request-TaEvidenceSubmission) {
-                    if (Wait-ForEditorsToClose) { continue }
-                    $evidenceOnly = $true
-                    break
-                }
-            } elseif ($a -eq 's') {
-                if (-not $canOverride) {
-                    Write-Host '  上の赤い項目を直してから提出してください．撮影は続いています．' -ForegroundColor Red
-                    continue
-                }
-                Write-SubmissionAttempt -FolderName $expectedName
-                if (Read-YesNo '  本当にこのまま提出しますか？ 回収で再提出になる可能性が高いです (Y/N)') {
-                    if (Wait-ForEditorsToClose) { continue }
-                    $taOverride = $true
-                    Write-Log "NG $($ngItems.Count) 件のまま提出（S）"
-                    break
-                }
-            } elseif ($a -eq 'f') {
-                $script:DeclinedFixes = @{}
-            }
-            continue
-        }
-
-        # 3) はじかれる項目なし → 最終確認
-        $warnItems = @($check.Issues | Where-Object { $_.Level -eq 'WARN' })
-        Write-Host '  ○ 回収ではじかれる項目はありません．' -ForegroundColor Green
-        if ($warnItems.Count -gt 0) {
-            Write-Host "    （黄色の注意が $($warnItems.Count) 件あります．気になるなら直してから Enter）" -ForegroundColor Yellow
-        }
-        Write-Host '  ・提出するファイルを保存し，エディタを閉じたことを確認してください．'
-        Write-Host '  ・提出するとキャプチャが止まります．止まった後に直すときは 1_start.bat から（再提出）．'
-        Write-Host '  （Y: 提出する ／ Enter: もう一度確認する ／ F: 直す案をもう一度聞く ／ Q: やめる ／ T: 撮影 ZIP を提出（TA 承認））' -ForegroundColor DarkGray
-        Write-SubmissionAttempt -FolderName $expectedName
-        $a = (ConvertTo-HalfWidth (Read-Host '  提出しますか？')).ToLowerInvariant()
-
-        if (@('y', 'yes', 'はい') -contains $a) {
-            if (Wait-ForEditorsToClose) { continue }
-            break
-        } elseif ($a -eq 't') {
-            if (Request-TaEvidenceSubmission) {
-                if (Wait-ForEditorsToClose) { continue }
-                $evidenceOnly = $true
-                break
-            }
-        } elseif ($a -eq 'q' -or $a -eq 'n') {
-            Write-Log '提出前チェックで中止'
-            Write-Host ''
-            Write-Host '  提出をやめました．キャプチャは続いています（止めていません）．' -ForegroundColor Green
-            Write-Host '  提出するときは，もう一度 2_submit.bat を実行してください（1_start.bat は不要）．' -ForegroundColor Green
-            exit 2
-        } elseif ($a -eq 'f') {
-            $script:DeclinedFixes = @{}
-        }
-    }
-
-    $ngItems = @($check.Issues | Where-Object { $_.Level -eq 'NG' })
-    $finalCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir '' -AllowTaOverride:$taOverride -AllowEvidenceOnly:$evidenceOnly
-    $finalErrors = @($finalCheck.Issues | Where-Object { $_.Level -eq 'NG' })
-    if ($finalErrors.Count -gt 0) {
-        Stop-WithError -Title '回答用フォルダに直す必要がある項目があります．撮影は続いています．' `
-            -Detail @($finalErrors | ForEach-Object { $_.Text }) `
-            -Hint @('画面の指示に従って解答を直し，もう一度 2_submit.bat を実行してください．')
-    }
-    $answerFiles = @($finalCheck.AnswerFiles)
-    Write-Log "提出前チェック: 解答 $($answerFiles.Count) 件 / NG $($ngItems.Count) 件で提出"
-
-    # -----------------------------------------------------
-    # キャプチャ停止 → ZIP作成・配置（失敗時は古いZIPをロールバック）
-    # -----------------------------------------------------
-    $timestamp = Get-NowText 'yyyy_MM_dd_HHmmss'
-    $zipName = "${studentId}_${timestamp}.zip"
-
-    # 一時作業場所は毎回専用フォルダにする（提出ZIP名に乱数は付けない）．
-    $tempWorkDir = Join-Path $env:TEMP (
-        'CaptureSystemZip_' + [guid]::NewGuid().ToString('N')
-    )
-    $tempZip = Join-Path $tempWorkDir $zipName
-
-    # 作業用ファイルは .zip にしないため，フォルダ内のZIP数に含まれない．
-    $stageZip = Join-Path $answerDir (
-        '.incoming_' + [guid]::NewGuid().ToString('N') + '.partial'
-    )
-    $finalZip = Join-Path $answerDir $zipName
-
-    $zipReady = $false
-    $newFinalPlaced = $false
-    $errorMessage = ''
-    $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
-    $backups = New-Object 'System.Collections.Generic.List[object]'
-    $oldZipCount = 0
-    $backupDir = Join-Path $env:LOCALAPPDATA (
-        "Microsoft\CaptureSystemZipHistory\${studentId}_${todayStr}"
-    )
-
-    try {
         Assert-CaptureReadyForSubmission $saveDir
-        # 画像があることを先に確認し，無ければキャプチャを止めない．
-        $images = @(
-            Get-ChildItem -LiteralPath $saveDir -File -Recurse -Force -ErrorAction Stop |
-            Where-Object { $_.Extension -in @('.jpg', '.jpeg') }
-        )
-        if ($images.Count -eq 0) {
-            throw 'キャプチャ画像が1枚も見つかりません．'
+        if ((Get-NowText 'yyyy_MM_dd') -ne $todayStr -or (Test-CaptureWarningPending $saveDir)) {
+            Stop-WithError -Title '日付または試験中の警告状態が変わりました．' -Hint @('TA に確認してください．')
         }
-
-        Stop-CaptureProcess -TargetPaths $targetPaths -SessionDir $saveDir
-
-        if (Test-Path -LiteralPath $sessionStatePath -PathType Leaf) {
-            throw 'ネットワーク警告状態を検出しました．提出できません．'
-        }
-
-        # 2. 元データを専用の一時フォルダへZIP化
-        New-Item -ItemType Directory -Path $tempWorkDir -ErrorAction Stop |
-            Out-Null
-
-        Write-Host '[処理中] キャプチャデータをZIPに圧縮しています...' -ForegroundColor Cyan
-
-        Add-Type -AssemblyName System.IO.Compression
-        Add-Type -AssemblyName System.IO.Compression.FileSystem
-
-        [System.IO.Compression.ZipFile]::CreateFromDirectory(
-            $saveDir,
-            $tempZip,
-            [System.IO.Compression.CompressionLevel]::Optimal,
-            $false
-        )
-
-        if (-not (Test-Path -LiteralPath $tempZip -PathType Leaf)) {
-            throw 'ZIPファイルを作成できませんでした．'
-        }
-        if ((Get-Item -LiteralPath $tempZip -ErrorAction Stop).Length -le 0) {
-            throw 'ZIPファイルのサイズが0バイトです．'
-        }
-        if (-not (Test-ZipArchive -ZipPath $tempZip)) {
-            throw 'ZIP内のキャプチャ画像を確認できませんでした．'
-        }
-
-        # 3. 新しいZIPを仮ファイル名で配置し，コピー結果を検証
-        Write-Host '[処理中] 新しいZIPを検証しています...' -ForegroundColor Cyan
-
-        Copy-Item -LiteralPath $tempZip -Destination $stageZip -ErrorAction Stop
-
-        $sourceSize = (Get-Item -LiteralPath $tempZip -ErrorAction Stop).Length
-        $stagedSize = (Get-Item -LiteralPath $stageZip -ErrorAction Stop).Length
-        if ($sourceSize -ne $stagedSize) {
-            throw 'ZIPコピー前後のファイルサイズが一致しません．'
-        }
-
-        $sourceHash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256 `
-            -ErrorAction Stop).Hash
-        $stagedHash = (Get-FileHash -LiteralPath $stageZip -Algorithm SHA256 `
-            -ErrorAction Stop).Hash
-        if ($sourceHash -ne $stagedHash) {
-            throw 'ZIPコピー前後のSHA-256が一致しません．'
-        }
-        if (-not (Test-ZipArchive -ZipPath $stageZip)) {
-            throw 'コピー後のZIP内のキャプチャ画像を確認できませんでした．'
-        }
-
-        # 4. 既存ZIPをすべて退避先にコピーし，各ファイルのSHA-256を照合
-        #    この段階では，古いZIPを提出用フォルダから消さない．
-        $oldZips = @(
-            Get-ChildItem -LiteralPath $answerDir -Filter '*.zip' `
-                -File -Force -ErrorAction Stop
-        )
-        $oldZipCount = $oldZips.Count
-
-        if ($oldZipCount -gt 0) {
-            Write-Host "[処理中] 以前のZIP ${oldZipCount}個を安全に退避しています..." -ForegroundColor Cyan
-
-            New-Item -ItemType Directory -Path $backupDir -Force `
-                -ErrorAction Stop | Out-Null
-
-            foreach ($oldZip in $oldZips) {
-                $backupPath = Join-Path $backupDir $oldZip.Name
-                $baseName = [System.IO.Path]::GetFileNameWithoutExtension($oldZip.Name)
-                $index = 1
-                while (Test-Path -LiteralPath $backupPath) {
-                    $backupPath = Join-Path $backupDir (
-                        '{0}_old{1:D2}.zip' -f $baseName, $index
+        $check = $null
+        $taOverride = $false
+        $evidenceOnly = $false
+        :review while ($true) {
+            [void](Wait-ForEditorsToClose)
+            # 自動修正が途中で止まって残した解答の控えがあれば，どちらの版を提出するか TA が決めるまで進めない．
+            try {
+                $keptCopies = @(Get-ChildItem -LiteralPath $answerDir -File -Force -ErrorAction Stop |
+                    Where-Object { $_.Name -match '^\.incoming_[0-9a-f]{32}\.(bak|undo)$' })
+            } catch {
+                Stop-WithError -Title '解答用フォルダの中身を確認できません' -Guide '4-6' `
+                    -Detail @("解答用フォルダ: $answerDir", $_.Exception.Message) `
+                    -Hint @('解答用フォルダを開いているアプリやセキュリティ設定を TA が確認します．')
+            }
+            # 記録フォルダに移したあとで食い違いが分かった控えの目印（TA が確認して消すまで残る）．
+            # ログの用意とは別に場所を求め，確かめられなければ TA の確認で止める．
+            $markerDir = "%LOCALAPPDATA%\Microsoft\CaptureSystemSubmissionHistory\$expectedName\fix_backups"   # 表示用（算出に失敗した場合）
+            try {
+                $markerDir = Join-Path (Get-WorkflowDirectory $expectedName) 'fix_backups'
+                $reviewMarker = Join-Path $markerDir 'needs_ta_review.txt'
+                if (Test-Path -LiteralPath $reviewMarker -PathType Leaf -ErrorAction Stop) {
+                    $keptCopies += @(Get-Item -LiteralPath $reviewMarker -Force -ErrorAction Stop)
+                }
+            } catch {
+                Stop-WithError -Title '自動修正の記録を確認できません' -Guide '4-6' `
+                    -Detail @("記録フォルダ: $markerDir", $_.Exception.Message) `
+                    -Hint @('TA が記録フォルダを確認します．')
+            }
+            if ($keptCopies.Count -gt 0) {
+                # 目印には，記録フォルダに移した控えの場所が1行ずつ書いてある．その場所も詳細欄に出す．
+                $keptDetail = @(foreach ($copy in $keptCopies) {
+                    if ($copy.Name -eq 'needs_ta_review.txt') {
+                        "目印: $($copy.FullName)"
+                        try {
+                            foreach ($line in @(Get-Content -LiteralPath $copy.FullName -Encoding UTF8 -ErrorAction Stop)) { "  記録フォルダの控え: $line" }
+                        } catch {
+                            Write-Log "目印を読めません: $($copy.FullName) / $($_.Exception.Message)"
+                            "  目印の中身を読めません（$($_.Exception.Message)）．記録フォルダ（$(Split-Path -Parent $copy.FullName)）の控えを直接確かめるまで，目印は消さないでください．"
+                        }
+                    } else {
+                        "控え: $($copy.FullName)（$($copy.LastWriteTime.ToString('HH:mm:ss'))）"
+                    }
+                })
+                Stop-WithError -Title '自動修正のときに残した解答の控えがあります' -Guide '4-6' `
+                    -Detail $keptDetail `
+                    -Hint @(
+                        'どの内容を提出するか，TA と解答ファイルと控え（場所は「TA・教員向けの詳細」）を見比べて決めてください．',
+                        'TA は選んだ内容を正しい名前の解答ファイルに反映して確かめたうえで，解答用フォルダの控えを外に移し，needs_ta_review.txt があれば消して（両方あれば両方），2_submit.bat を開き直してください．'
                     )
-                    $index++
+            }
+            $check = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir $saveDir -Deep
+            if (Invoke-SubmissionFixes -Issues $check.Issues -StudentId $studentId -MonthDay $monthDay -AnswerDir $answerDir -SessionDir $saveDir) {
+                continue
+            }
+
+            $ngItems = @($check.Issues | Where-Object { $_.Level -eq 'NG' })
+            # 「今やること」を先に，結果を色付きの枠で，ファイルの一覧はその下に出す．
+            if ($ngItems.Count -gt 0) {
+                Set-CaptureStage -Title '提出前の確認：直す項目があります' -Description '赤い枠の項目を直して保存し，エディタを閉じてから「再確認」を押してください．' -Tone Warning -Step 2 -Action Self
+            } else {
+                Set-CaptureStage -Title '提出前の確認' -Description '内容を確かめて，よければ右下の「提出する」を押してください．' -Step 2
+            }
+            # 撮影が止まっていれば，この画面でも気づけるようにする（動いているときは何も出さない）．
+            Write-CaptureStateCallout -OnlyProblems
+            Show-SubmissionCheck $check
+            if ($ngItems.Count -eq 0) { Write-SubmissionAttempt -FolderName $expectedName }
+            Write-Host "学籍番号　$studentId" -ForegroundColor Cyan
+            Write-Host "解答用フォルダ　$placeLabel の $expectedName" -ForegroundColor Cyan
+            Write-FolderContents $answerDir
+
+            $choices = [ordered]@{ q = '提出をやめる'; o = '解答用フォルダを開く'; f = '修正案をもう一度見る' }
+            if ($script:ActiveWorkflow.latest) { $choices.keep = '再提出せずに退出する' }
+            $choices.recheck = '再確認'
+            $tones = @{ recheck = 'Primary' }
+            $primary = 'recheck'
+            $instruction = '赤い項目を直してから「再確認」を押してください．'
+            if ($ngItems.Count -eq 0) {
+                $choices.y = '提出する'
+                $tones = @{ recheck = 'Normal'; y = 'Success' }
+                $primary = 'y'
+                $instruction = '表示された内容で提出しますか？'
+            }
+            $action = Read-CaptureChoice -Text $instruction -Choices $choices -Primary $primary -Tones $tones -AllowTaShortcut
+            switch ($action) {
+                'o' { Open-SubmissionFolderForRepair -AnswerDir $answerDir -SessionDir $saveDir }
+                'f' { $script:DeclinedFixes = @{} }
+                'keep' { Exit-KeepingSubmission }
+                'q' {
+                    if (Read-CaptureConfirmation -Text '撮影を続けたまま，この提出操作をやめますか？' -Confirm '提出をやめる' -Back '確認に戻る') {
+                        Write-Log '提出前の確認で中止'
+                        Set-CaptureStage -Title '提出を中止しました' -Description 'まだ提出していません．提出するときは，もう一度 2_submit.bat を開いてください．' -Guide '4-1'
+                        Write-CaptureStateCallout
+                        Wait-CaptureClose
+                        exit 2
+                    }
                 }
-
-                # 中途半端なバックアップを完成ZIPとして残さない．
-                $pendingBackup = Join-Path $backupDir (
-                    '.backup_' + [guid]::NewGuid().ToString('N') + '.partial'
-                )
-                try {
-                    Copy-Item -LiteralPath $oldZip.FullName `
-                        -Destination $pendingBackup -ErrorAction Stop
-
-                    $oldSize = (Get-Item -LiteralPath $oldZip.FullName `
-                        -ErrorAction Stop).Length
-                    $backupSize = (Get-Item -LiteralPath $pendingBackup `
-                        -ErrorAction Stop).Length
-                    if ($oldSize -ne $backupSize) {
-                        throw "古いZIPのバックアップサイズが一致しません: $($oldZip.Name)"
+                'y' {
+                    if ($ngItems.Count -eq 0 -and -not (Wait-ForEditorsToClose)) { break review }
+                }
+                'ta' {
+                    $taChoices = [ordered]@{ evidence = '撮影 ZIP を提出' }
+                    if ($ngItems.Count -gt 0) {
+                        $usbCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir '' -AllowTaOverride
+                        if (@($usbCheck.Issues | Where-Object { $_.Level -eq 'NG' }).Count -eq 0) {
+                            $taChoices.override = 'このまま提出'
+                        }
                     }
-
-                    $oldHash = (Get-FileHash -LiteralPath $oldZip.FullName `
-                        -Algorithm SHA256 -ErrorAction Stop).Hash
-                    $backupHash = (Get-FileHash -LiteralPath $pendingBackup `
-                        -Algorithm SHA256 -ErrorAction Stop).Hash
-                    if ($oldHash -ne $backupHash) {
-                        throw "古いZIPのバックアップ検証に失敗しました: $($oldZip.Name)"
+                    $selected = Read-SubmissionTaAction -Choices $taChoices
+                    if ($selected -eq 'override') {
+                        Write-SubmissionAttempt -FolderName $expectedName
+                        $accept = Read-CaptureConfirmation -Text '回収で再提出になる可能性があります．このまま提出しますか？' -Confirm 'このまま提出する' -Back '確認に戻る' -Caution
+                        if ($accept -and -not (Wait-ForEditorsToClose)) {
+                            $taOverride = $true
+                            Write-Log "TA が承認して提出（確認項目 $($ngItems.Count) 件）"
+                            break review
+                        }
+                    } elseif ($selected -eq 'evidence') {
+                        $accept = Read-CaptureConfirmation -Text '解答が0個の場合，回収側では再提出になります．撮影 ZIP の提出に進みますか？' -Confirm '撮影 ZIP を提出する' -Back '確認に戻る' -Caution
+                        if ($accept -and -not (Wait-ForEditorsToClose)) {
+                            $evidenceOnly = $true
+                            Write-Log 'TA が撮影 ZIP の提出を承認'
+                            break review
+                        }
                     }
-
-                    Move-Item -LiteralPath $pendingBackup `
-                        -Destination $backupPath -ErrorAction Stop
-
-                    $backups.Add([pscustomobject]@{
-                        Original = $oldZip.FullName
-                        Backup   = $backupPath
-                        Hash     = $oldHash
-                    })
-                } finally {
-                    Remove-Item -LiteralPath $pendingBackup -Force `
-                        -ErrorAction SilentlyContinue
                 }
             }
         }
 
-        # 5. 全バックアップの照合が済んだ場合だけ古いZIPを取り除く
-        #    以降に失敗した場合は，バックアップから元の位置へ復元する．
-        foreach ($oldZip in $oldZips) {
-            Remove-Item -LiteralPath $oldZip.FullName `
-                -Force -ErrorAction Stop
+        Set-CaptureStage -Title '提出用 ZIP を作成しています' -Description '終わるまで画面を閉じず，解答ファイルも変更しないでください．' -Step 3
+        $ngItems = @($check.Issues | Where-Object { $_.Level -eq 'NG' })
+        $finalCheck = Get-SubmissionCheck -AnswerDir $answerDir -StudentId $studentId -MonthDay $monthDay -SaveDir '' -AllowTaOverride:$taOverride -AllowEvidenceOnly:$evidenceOnly
+        $finalErrors = @($finalCheck.Issues | Where-Object { $_.Level -eq 'NG' })
+        if ($finalErrors.Count -gt 0) {
+            # 確認画面のあとに解答が変わった（エディタで保存した等）．学生が直せる．
+            Stop-WithError -SelfFix -Guide '3-3' -Title '提出前の確認のあとで，解答用フォルダが変わりました' `
+                -Items @($finalErrors | ForEach-Object { $_.Text }) `
+                -Hint @('上の項目を直して保存し，エディタを閉じてください．', 'この画面を閉じて，もう一度 2_submit.bat を開いてください．')
         }
+        $answerFiles = @($finalCheck.AnswerFiles)
+        Write-Log "提出前チェック: 解答 $($answerFiles.Count) 件 / NG $($ngItems.Count) 件で提出"
 
-        # 6. 仮ZIPを正式なファイル名で公開する
-        Move-Item -LiteralPath $stageZip -Destination $finalZip `
-            -ErrorAction Stop
-        $newFinalPlaced = $true
+        # -----------------------------------------------------
+        # 撮影を続けながら保存済み画像の ZIP を作る．TA 承認の撮影 ZIP モードでは先に撮影を止める．
+        # -----------------------------------------------------
+        $timestamp = Get-NowText 'yyyy_MM_dd_HHmmss'
+        $zipName = "${studentId}_${timestamp}.zip"
 
-        $finalHash = (Get-FileHash -LiteralPath $finalZip -Algorithm SHA256 `
-            -ErrorAction Stop).Hash
-        if ($finalHash -ne $sourceHash) {
-            throw '正式配置後のZIPのSHA-256が一致しません．'
-        }
-        if (-not (Test-ZipArchive -ZipPath $finalZip)) {
-            throw '正式配置後のZIP内のキャプチャ画像を確認できませんでした．'
-        }
-
-        # 隠しZIPも含めて，提出用フォルダにZIPが1つだけあることを確認
-        $remainingZips = @(
-            Get-ChildItem -LiteralPath $answerDir -Filter '*.zip' `
-                -File -Force -ErrorAction Stop
+        # 一時作業場所は毎回専用フォルダにする（提出ZIP名に乱数は付けない）．
+        $tempWorkDir = Join-Path $env:TEMP (
+            'CaptureSystemZip_' + [guid]::NewGuid().ToString('N')
         )
-        if ($remainingZips.Count -ne 1 -or
-            $remainingZips[0].FullName -ne $finalZip) {
-            throw '提出用フォルダ内のZIPが1つになっていません．'
-        }
+        $tempZip = Join-Path $tempWorkDir $zipName
 
-        $zipReady = $true
-        if ($oldZipCount -gt 0) {
-            Write-Host '[OK] 古いZIPを検証済みのバックアップへ退避しました．' -ForegroundColor Green
-            Write-Log "古いZIPの退避先: $backupDir"
-        }
-        Write-Host '[OK] 提出用フォルダ内のZIPは最新の1つだけです．' -ForegroundColor Green
+        # 作業用ファイルは .zip にしないため，フォルダ内のZIP数に含まれない．
+        $stageZip = Join-Path $answerDir (
+            '.incoming_' + [guid]::NewGuid().ToString('N') + '.partial'
+        )
+        $finalZip = Join-Path $answerDir $zipName
 
-    } catch {
-        $errorMessage = $_.Exception.Message
+        $zipReady = $false
+        $capturedStoppedByTa = $false   # TA 承認の撮影 ZIP で，撮影の停止が成功したか
+        $newFinalPlaced = $false
+        $errorMessage = ''
+        $rollbackErrors = New-Object 'System.Collections.Generic.List[string]'
+        $backups = New-Object 'System.Collections.Generic.List[object]'
+        $oldZipCount = 0
+        $backupDir = Join-Path $env:LOCALAPPDATA (
+            "Microsoft\CaptureSystemZipHistory\${studentId}_${todayStr}"
+        )
 
-        # 7. 失敗時ロールバック
-        #    新しく公開したZIPだけを消し，古いZIPを退避先から復元する．
-        if ($newFinalPlaced) {
-            try {
-                Remove-Item -LiteralPath $finalZip -Force -ErrorAction Stop
-            } catch {
-                $rollbackErrors.Add(
-                    "新しいZIPを取り除けません: $($_.Exception.Message)"
+        try {
+            $captureStatus = Assert-CaptureReadyForSubmission -SaveDir $saveDir -PassStatus
+            $imageNamePattern = '^' + [regex]::Escape($studentId) + '_[0-9]{3,}_[0-9]{6}\.jpg$'
+            # 撮影本体が完成名に切り替えた画像だけ，一度だけ列挙する．
+            $images = @(
+                Get-ChildItem -LiteralPath $saveDir -File -Filter '*.jpg' -Force -ErrorAction Stop |
+                Where-Object { $_.Name -match $imageNamePattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+                Sort-Object Name
+            )
+            if ($images.Count -eq 0) {
+                throw 'キャプチャ画像が1枚も見つかりません．'
+            }
+
+            if ($evidenceOnly) {
+                Stop-CaptureProcess -TargetPaths $targetPaths -SessionDir $saveDir
+                $capturedStoppedByTa = $true   # 停止処理が最後まで成功した
+                $images = @(
+                    Get-ChildItem -LiteralPath $saveDir -File -Filter '*.jpg' -Force -ErrorAction Stop |
+                    Where-Object { $_.Name -match $imageNamePattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
+                    Sort-Object Name
                 )
             }
-        }
 
-        foreach ($entry in $backups) {
-            try {
-                if (-not (Test-Path -LiteralPath $entry.Original -PathType Leaf)) {
-                    Copy-Item -LiteralPath $entry.Backup `
-                        -Destination $entry.Original -ErrorAction Stop
-                }
+            if (Test-CaptureWarningPending $saveDir) {
+                throw '試験中の警告状態を検出しました．提出できません．'
+            }
 
-                $restoredHash = (Get-FileHash -LiteralPath $entry.Original `
-                    -Algorithm SHA256 -ErrorAction Stop).Hash
-                if ($restoredHash -ne $entry.Hash) {
-                    throw "復元したZIPのSHA-256が一致しません: $($entry.Original)"
+            # 2. 元データを専用の一時フォルダへZIP化
+            New-Item -ItemType Directory -Path $tempWorkDir -ErrorAction Stop |
+                Out-Null
+
+            Write-Host '[処理中] キャプチャデータをZIPに圧縮しています...' -ForegroundColor Cyan
+
+            $answers = @(Get-CaptureAnswerInventory $answerDir)
+            New-CaptureSnapshotArchive -ZipPath $tempZip -SessionDir $saveDir -StudentId $studentId `
+                -ExamDate $todayStr.Replace('_','-') -Images $images -Answers $answers -CaptureVersion $captureStatus.VERSION
+
+            if (-not (Test-Path -LiteralPath $tempZip -PathType Leaf)) {
+                throw 'ZIPファイルを作成できませんでした．'
+            }
+            if ((Get-Item -LiteralPath $tempZip -ErrorAction Stop).Length -le 0) {
+                throw 'ZIPファイルのサイズが0バイトです．'
+            }
+            if (-not (Test-ZipArchive -ZipPath $tempZip)) {
+                throw 'ZIP内のキャプチャ画像を確認できませんでした．'
+            }
+
+            # 3. 新しいZIPを仮ファイル名で配置し，コピー結果を検証
+            Write-Host '[処理中] 新しいZIPを検証しています...' -ForegroundColor Cyan
+
+            Copy-Item -LiteralPath $tempZip -Destination $stageZip -ErrorAction Stop
+
+            $sourceSize = (Get-Item -LiteralPath $tempZip -ErrorAction Stop).Length
+            $stagedSize = (Get-Item -LiteralPath $stageZip -ErrorAction Stop).Length
+            if ($sourceSize -ne $stagedSize) {
+                throw 'ZIPコピー前後のファイルサイズが一致しません．'
+            }
+
+            $sourceHash = (Get-FileHash -LiteralPath $tempZip -Algorithm SHA256 `
+                -ErrorAction Stop).Hash
+            $stagedHash = (Get-FileHash -LiteralPath $stageZip -Algorithm SHA256 `
+                -ErrorAction Stop).Hash
+            if ($sourceHash -ne $stagedHash) {
+                throw 'ZIPコピー前後のSHA-256が一致しません．'
+            }
+            if (-not (Test-ZipArchive -ZipPath $stageZip)) {
+                throw 'コピー後のZIP内のキャプチャ画像を確認できませんでした．'
+            }
+
+            # 4. 既存ZIPをすべて退避先にコピーし，各ファイルのSHA-256を照合
+            #    この段階では，古いZIPを提出用フォルダから消さない．
+            $oldZips = @(
+                Get-ChildItem -LiteralPath $answerDir -Filter '*.zip' `
+                    -File -Force -ErrorAction Stop
+            )
+            $oldZipCount = $oldZips.Count
+
+            if ($oldZipCount -gt 0) {
+                Write-Host "[処理中] 以前のZIP ${oldZipCount}個を安全に退避しています..." -ForegroundColor Cyan
+
+                New-Item -ItemType Directory -Path $backupDir -Force `
+                    -ErrorAction Stop | Out-Null
+
+                foreach ($oldZip in $oldZips) {
+                    $backupPath = Join-Path $backupDir $oldZip.Name
+                    $baseName = [System.IO.Path]::GetFileNameWithoutExtension($oldZip.Name)
+                    $index = 1
+                    while (Test-Path -LiteralPath $backupPath) {
+                        $backupPath = Join-Path $backupDir (
+                            '{0}_old{1:D2}.zip' -f $baseName, $index
+                        )
+                        $index++
+                    }
+
+                    # 中途半端なバックアップを完成ZIPとして残さない．
+                    $pendingBackup = Join-Path $backupDir (
+                        '.backup_' + [guid]::NewGuid().ToString('N') + '.partial'
+                    )
+                    try {
+                        Copy-Item -LiteralPath $oldZip.FullName `
+                            -Destination $pendingBackup -ErrorAction Stop
+
+                        $oldSize = (Get-Item -LiteralPath $oldZip.FullName `
+                            -ErrorAction Stop).Length
+                        $backupSize = (Get-Item -LiteralPath $pendingBackup `
+                            -ErrorAction Stop).Length
+                        if ($oldSize -ne $backupSize) {
+                            throw "古いZIPのバックアップサイズが一致しません: $($oldZip.Name)"
+                        }
+
+                        $oldHash = (Get-FileHash -LiteralPath $oldZip.FullName `
+                            -Algorithm SHA256 -ErrorAction Stop).Hash
+                        $backupHash = (Get-FileHash -LiteralPath $pendingBackup `
+                            -Algorithm SHA256 -ErrorAction Stop).Hash
+                        if ($oldHash -ne $backupHash) {
+                            throw "古いZIPのバックアップ検証に失敗しました: $($oldZip.Name)"
+                        }
+
+                        Move-Item -LiteralPath $pendingBackup `
+                            -Destination $backupPath -ErrorAction Stop
+
+                        $backups.Add([pscustomobject]@{
+                            Original = $oldZip.FullName
+                            Backup   = $backupPath
+                            Hash     = $oldHash
+                        })
+                    } finally {
+                        Remove-Item -LiteralPath $pendingBackup -Force `
+                            -ErrorAction SilentlyContinue
+                    }
                 }
-            } catch {
-                $rollbackErrors.Add(
-                    "古いZIPを復元できません: $($entry.Original) / $($_.Exception.Message)"
-                )
+            }
+
+            # 5. 全バックアップの照合が済んだ場合だけ古いZIPを取り除く
+            #    以降に失敗した場合は，バックアップから元の位置へ復元する．
+            foreach ($oldZip in $oldZips) {
+                Remove-Item -LiteralPath $oldZip.FullName `
+                    -Force -ErrorAction Stop
+            }
+
+            # 6. 仮ZIPを正式なファイル名で公開する
+            Move-Item -LiteralPath $stageZip -Destination $finalZip `
+                -ErrorAction Stop
+            $newFinalPlaced = $true
+
+            $finalHash = (Get-FileHash -LiteralPath $finalZip -Algorithm SHA256 `
+                -ErrorAction Stop).Hash
+            if ($finalHash -ne $sourceHash) {
+                throw '正式配置後のZIPのSHA-256が一致しません．'
+            }
+            if (-not (Test-ZipArchive -ZipPath $finalZip)) {
+                throw '正式配置後のZIP内のキャプチャ画像を確認できませんでした．'
+            }
+
+            # 隠しZIPも含めて，提出用フォルダにZIPが1つだけあることを確認
+            $remainingZips = @(
+                Get-ChildItem -LiteralPath $answerDir -Filter '*.zip' `
+                    -File -Force -ErrorAction Stop
+            )
+            if ($remainingZips.Count -ne 1 -or
+                $remainingZips[0].FullName -ne $finalZip) {
+                throw '提出用フォルダ内のZIPが1つになっていません．'
+            }
+
+            if ((Get-NowText 'yyyy_MM_dd') -ne $todayStr -or (Test-CaptureWarningPending $saveDir)) {
+                throw 'ZIP の作成中に日付または警告状態が変わりました．'
+            }
+            $script:ActiveWorkflow.pending = [pscustomobject]@{
+                zip_name = $zipName
+                sha256 = $finalHash.ToLowerInvariant()
+                ta_override = $taOverride
+                evidence_only = $evidenceOnly
+            }
+            Set-CaptureWorkflow -FolderName $expectedName -State $script:ActiveWorkflow
+            $zipReady = $true
+            if ($oldZipCount -gt 0) {
+                Write-Host '[OK] 古いZIPを検証済みのバックアップへ退避しました．' -ForegroundColor Green
+                Write-Log "古いZIPの退避先: $backupDir"
+            }
+            Write-Host '[OK] 提出用フォルダ内のZIPは最新の1つだけです．' -ForegroundColor Green
+
+        } catch {
+            $errorMessage = $_.Exception.Message
+
+            # 7. 失敗時ロールバック
+            #    新しく公開したZIPだけを消し，古いZIPを退避先から復元する．
+            if ($newFinalPlaced) {
+                try {
+                    Remove-Item -LiteralPath $finalZip -Force -ErrorAction Stop
+                } catch {
+                    $rollbackErrors.Add(
+                        "新しいZIPを取り除けません: $($_.Exception.Message)"
+                    )
+                }
+            }
+
+            foreach ($entry in $backups) {
+                try {
+                    if (-not (Test-Path -LiteralPath $entry.Original -PathType Leaf)) {
+                        Copy-Item -LiteralPath $entry.Backup `
+                            -Destination $entry.Original -ErrorAction Stop
+                    }
+
+                    $restoredHash = (Get-FileHash -LiteralPath $entry.Original `
+                        -Algorithm SHA256 -ErrorAction Stop).Hash
+                    if ($restoredHash -ne $entry.Hash) {
+                        throw "復元したZIPのSHA-256が一致しません: $($entry.Original)"
+                    }
+                } catch {
+                    $rollbackErrors.Add(
+                        "古いZIPを復元できません: $($entry.Original) / $($_.Exception.Message)"
+                    )
+                }
+            }
+
+        } finally {
+            # 使いかけの仮ファイルを提出フォルダに残さない．
+            Remove-Item -LiteralPath $stageZip -Force -ErrorAction SilentlyContinue
+
+            # 成功した場合だけ一時ZIPと作業フォルダを削除．
+            # 失敗時には診断・手動復旧用に残す．
+            if ($zipReady) {
+                Remove-Item -LiteralPath $tempWorkDir -Recurse -Force `
+                    -ErrorAction SilentlyContinue
             }
         }
 
-    } finally {
-        # 使いかけの仮ファイルを提出フォルダに残さない．
-        Remove-Item -LiteralPath $stageZip -Force -ErrorAction SilentlyContinue
-
-        # 成功した場合だけ一時ZIPと作業フォルダを削除．
-        # 失敗時には診断・手動復旧用に残す．
-        if ($zipReady) {
-            Remove-Item -LiteralPath $tempWorkDir -Recurse -Force `
-                -ErrorAction SilentlyContinue
-        }
-    }
-
-    # -----------------------------------------------------
-    # 失敗時：元キャプチャデータを保持する
-    # -----------------------------------------------------
-    if (-not $zipReady) {
-        Write-Log "ZIP失敗: $errorMessage"
-        Write-Host ''
-        Write-Host '==================================================' -ForegroundColor Red
-        Write-Host '[提出失敗] ZIPの作成・配置に失敗しました．' -ForegroundColor Red
-        Write-Host "原因: $errorMessage" -ForegroundColor Yellow
-        Write-Host ''
-        Write-Host '元のキャプチャデータは削除していません．' -ForegroundColor Green
-        Write-Host "-> $saveDir" -ForegroundColor Yellow
-
-        if (Test-Path -LiteralPath $tempZip -PathType Leaf) {
-            Write-Host '新規作成した一時ZIPも残しています．' -ForegroundColor Yellow
-            Write-Host "-> $tempZip" -ForegroundColor Yellow
-        }
-        if ($backups.Count -gt 0) {
-            Write-Host '以前のZIPの検証済みバックアップ:' -ForegroundColor Yellow
-            Write-Host "-> $backupDir" -ForegroundColor Yellow
-        }
-        if ($rollbackErrors.Count -gt 0) {
-            Write-Host '[重要] 古いZIPを完全には元に戻せませんでした．' -ForegroundColor Red
-            foreach ($detail in $rollbackErrors) {
-                Write-Host "  $detail" -ForegroundColor Red
+        # -----------------------------------------------------
+        # 失敗時：元キャプチャデータを保持する
+        # -----------------------------------------------------
+        if (-not $zipReady) {
+            # 学生には「データは無事」「TA を呼ぶ」だけを見せ，パスや原因は詳細欄とログに残す．
+            $tempKept = Test-Path -LiteralPath $tempZip -PathType Leaf
+            Write-Log ("ZIP失敗: $errorMessage / 撮影データ: $saveDir / 一時ZIP: $(if ($tempKept) { $tempZip } else { 'なし' })" +
+                " / 退避: $(if ($backups.Count) { $backupDir } else { 'なし' }) / 復元エラー: $(@($rollbackErrors) -join ' / ')")
+            Set-CaptureStage -Title '提出用 ZIP を作れませんでした' -Description '手を挙げて TA を呼び，この画面を見せてください．画面は閉じずにそのままにしてください．' -Tone Error -Step 3
+            # 撮影の状態は，いまの状態を確かめてから伝える（ZIP 作成中に撮影が止まった場合を見落とさない）．
+            $keptLines = @('撮影した画像は消していません．', (Get-CaptureStateLine -SaveDir $saveDir -StoppedByTa:$capturedStoppedByTa -Context 'ZIP失敗時'))
+            Write-CaptureCallout -Tone Success -Title '撮影データは無事です' -Lines $keptLines
+            if ($rollbackErrors.Count -gt 0) {
+                Write-CaptureCallout -Tone Error -Title '前回の提出 ZIP を元の場所に戻せませんでした' -Lines @('検証済みの控えは残っています．TA が詳細を確認します．')
+            } elseif ($backups.Count -gt 0) {
+                Write-CaptureCallout -Tone Info -Lines @('前回の提出 ZIP は元の場所に戻しました．')
             }
-        } else {
-            Write-Host '[復旧] 以前のZIPは元の位置に保持・復元しました．' -ForegroundColor Green
+            Write-CaptureDetail "原因: $errorMessage"
+            Write-CaptureDetail "撮影データ: $saveDir"
+            if ($tempKept) { Write-CaptureDetail "作成途中の一時 ZIP（残しています）: $tempZip" }
+            if ($backups.Count -gt 0) { Write-CaptureDetail "前回の ZIP の検証済みの控え: $backupDir" }
+            foreach ($detail in $rollbackErrors) { Write-CaptureDetail "復元エラー: $detail" }
+            Write-CaptureDetail "提出ログ　$script:TempLog"
+            if ($script:SessionLog) { Write-CaptureDetail "提出ログ（学生別）　$script:SessionLog" }
+            Wait-CaptureClose -KeepForTa
+            exit 1
         }
 
-        Write-Host 'この画面を閉じずに，手を挙げて TA を呼んでください．' -ForegroundColor Cyan
-        Write-Host '==================================================' -ForegroundColor Red
-        exit 1
+
+        Write-Log "ZIP作成: $finalZip / 保存済みの撮影画像 $($images.Count) 枚"
+        $answerFilesAfter = @(Get-AnswerFiles $answerDir)
+        $zipLines = @("解答用フォルダ（$placeLabel）： ZIP 1個 ／ 解答ファイル $($answerFilesAfter.Count)個")
+        $zipLines += (Get-CaptureStateLine -SaveDir $saveDir -StoppedByTa:$capturedStoppedByTa -Context 'ZIP作成後')
+        $zipLines += 'USB の確認が終わるまで，解答ファイルを変更しないでください．'
+        # 次の USB 待ちの画面に表示する（ここで表示してもすぐ画面が切り替わるため）．
+        $script:ZipCreatedNote = $zipLines
+        $script:ZipCreatedDetail = $script:LastCaptureStateDetail
+
+        if (-not (Invoke-UsbStep -AnswerDir $answerDir -FolderName $expectedName -ZipName $zipName `
+            -AllowTaOverride:$taOverride -AllowEvidenceOnly:$evidenceOnly)) { exit 0 }
     }
-
-
-    # -----------------------------------------------------
-    # ZIP正常配置後：今回のキャプチャデータのみ削除
-    # -----------------------------------------------------
-    Write-Log "ZIP作成: $finalZip"
-    $cleanupSucceeded = $true
-
-    try {
-        Remove-Item -LiteralPath $saveDir -Recurse -Force -ErrorAction Stop
-    } catch {
-        $cleanupSucceeded = $false
-        Write-Log "元データ整理失敗: $($_.Exception.Message)"
-    }
-
-    $answerFilesAfter = @(Get-AnswerFiles $answerDir)
-
-    Write-Host ''
-    Write-Host '==================================================' -ForegroundColor Green
-    Write-Host '  提出用ZIPができました（キャプチャは止まりました）' -ForegroundColor Green
-    Write-Host '==================================================' -ForegroundColor Green
-    Write-Host "  回答用フォルダ（$placeLabel）の中身："
-    Write-FolderContents $answerDir
-    Write-Host "     → ZIP 1個 ／ 解答ファイル $($answerFilesAfter.Count)個" -ForegroundColor Cyan
-    if (-not $cleanupSucceeded) {
-        Write-Host '  [注意] 元キャプチャデータの整理は未完了です（ZIP は配置済み）．TA に伝えてください．' -ForegroundColor Yellow
-    }
-    Write-Host '  ※ ここから先，回答用フォルダの中身を変えないでください（変えるなら再提出の手順で）．' -ForegroundColor Yellow
-
-    # -----------------------------------------------------
-    # USB メモリへ
-    # -----------------------------------------------------
-    [void](Invoke-UsbStep -AnswerDir $answerDir -FolderName $expectedName -ZipName $zipName -AllowTaOverride:$taOverride -AllowEvidenceOnly:$evidenceOnly)
-
-    Write-ResubmitGuide
-    Write-Host ''
-    exit 0
 
 } catch {
     $pos = ''
     try { $pos = $_.InvocationInfo.PositionMessage } catch {}
     Stop-WithError -Title '予期しないエラーが発生しました．' `
         -Detail @($_.Exception.Message, $pos)
+} finally {
+    if ($workflowLock) { $workflowLock.Dispose() }
 }

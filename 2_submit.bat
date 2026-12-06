@@ -1,58 +1,11 @@
 @echo off
 setlocal
 cd /d "%SystemRoot%"
-title 提出
-
-if not exist "%~dp0submit.ps1" goto NOFILE
-
-powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0submit.ps1"
-set "RC=%ERRORLEVEL%"
-
-if "%RC%"=="0" goto OK
-if "%RC%"=="2" goto CANCEL
-if "%RC%"=="3" goto OK
-if "%RC%"=="9009" goto NOPS
-goto FAIL
-
-:OK
-echo.
-echo 何かキーを押すと，この画面を閉じます．
-pause >nul
-exit /b 0
-
-:CANCEL
-echo.
-echo 何かキーを押すと，この画面を閉じます．（キャプチャは続いています）
-pause >nul
-exit /b 0
+set "engine=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
+if not exist "%~dp0launch.ps1" goto NOFILE
+start "" "%engine%" -NoLogo -NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0launch.ps1" -Mode Submit
+exit /b
 
 :NOFILE
-echo.
-echo ==================================================
-echo  [提出できません] 必要なファイルが見つかりません．
-echo   場所: "%~dp0"
-echo   この画面を閉じずに，手を挙げて TA を呼んでください．
-echo ==================================================
-goto WAIT
-
-:NOPS
-echo.
-echo ==================================================
-echo  [提出できません] PowerShell を起動できませんでした．
-echo   この画面を閉じずに，手を挙げて TA を呼んでください．
-echo ==================================================
-goto WAIT
-
-:FAIL
-echo.
-echo ==================================================
-echo  [提出が終わっていません] 終了コード %RC%
-echo   上に出ている赤字・黄色の文字が原因です．
-echo   この画面を閉じずに，手を挙げて TA を呼んでください．
-echo   （TA用ログ） "%TEMP%\CaptureSystem_submit.log"
-echo ==================================================
-goto WAIT
-
-:WAIT
-pause >nul
+start "" "%engine%" -NoLogo -NoProfile -Sta -WindowStyle Hidden -Command "Add-Type -AssemblyName System.Windows.Forms; [void][Windows.Forms.MessageBox]::Show('ZIP をすべて展開し，プロ概論実技試験用システム_Windows フォルダの中から起動してください．', 'プロ概論実技試験用システム_Windows')"
 exit /b 1

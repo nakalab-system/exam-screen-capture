@@ -9,7 +9,7 @@ cd /d "%SystemRoot%"
 set "engine=%SystemRoot%\System32\WindowsPowerShell\v1.0\powershell.exe"
 set "resume="
 if "%~1"=="--resubmit" set "resume=-ResumeSubmission"
-if not exist "%~dp0launch.ps1" "%engine%" -NoLogo -NoProfile -Sta -WindowStyle Hidden -EncodedCommand QQBkAGQALQBUAHkAcABlACAALQBBAHMAcwBlAG0AYgBsAHkATgBhAG0AZQAgAFMAeQBzAHQAZQBtAC4AVwBpAG4AZABvAHcAcwAuAEYAbwByAG0AcwA7ACAAWwB2AG8AaQBkAF0AWwBXAGkAbgBkAG8AdwBzAC4ARgBvAHIAbQBzAC4ATQBlAHMAcwBhAGcAZQBCAG8AeABdADoAOgBTAGgAbwB3ACgAJwBaAEkAUAAgAJIwWTB5MGYwVVyLlVcwDP/XMO0wgmnWip9bgGJmihOaKHW3MLkwxjDgMF8AVwBpAG4AZABvAHcAcwAgANUwqTDrMMAwbjAtTkswiTB3jdVSVzBmME8wYDBVMEQwDv8nACwAIAAnANcw7TCCadaKn1uAYmaKE5oodbcwuTDGMOAwXwBXAGkAbgBkAG8AdwBzACcAKQA=
+if not exist "%~dp0launch.ps1" "%engine%" -NoLogo -NoProfile -Sta -WindowStyle Hidden -EncodedCommand QQBkAGQALQBUAHkAcABlACAALQBBAHMAcwBlAG0AYgBsAHkATgBhAG0AZQAgAFMAeQBzAHQAZQBtAC4AVwBpAG4AZABvAHcAcwAuAEYAbwByAG0AcwA7ACAAWwB2AG8AaQBkAF0AWwBXAGkAbgBkAG8AdwBzAC4ARgBvAHIAbQBzAC4ATQBlAHMAcwBhAGcAZQBCAG8AeABdADoAOgBTAGgAbwB3ACgAJwBaAEkAUAAgAJIwWTB5MGYwVVyLlVcwDP+CadaKZooTmrcwuTDGMOAwXwBWAGUAcgAxAC4AMAAgANUwqTDrMMAwbjAtTkswiTB3jdVSVzBmME8wYDBVMEQwDv8nACwAIAAnAIJp1opmihOatzC5MMYw4DBfAFYAZQByADEALgAwACcAKQA=
 if not exist "%~dp0launch.ps1" exit /b 1
 "%engine%" -NoLogo -NoProfile -Sta -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0launch.ps1" -Mode Start %resume%
 exit /b %errorlevel%

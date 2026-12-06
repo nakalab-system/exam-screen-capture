@@ -2,7 +2,7 @@
 param([ValidateSet('Start','Submit')][string]$Mode = 'Start', [switch]$ResumeSubmission)
 
 $ErrorActionPreference = 'Stop'
-$systemName = 'プロ概論実技試験用システム_Windows'
+$systemName = '概論試験システム_Ver1.0'
 $title = "$systemName ｜ 試験を始める"
 if ($Mode -eq 'Submit') { $title = "$systemName ｜ 解答を提出する" }
 

@@ -499,7 +499,7 @@ function Show-CaptureInterface {
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
-    <!-- 固定する部分：フェーズとステップ，画面タイトル．説明文と「困ったら」は下のスクロール部分の先頭に置く
+    <!-- 固定する部分：フェーズとステップ，画面タイトル．説明文は下のスクロール部分の先頭に置く
          （小さい画面・表示倍率が大きいときに，固定部分だけで高さを使い切らないため）． -->
     <Border Name="HeaderBand" Background="#FFFFFF" BorderBrush="#2F6FB5" BorderThickness="0,6,0,1" Padding="20,8,20,9">
       <StackPanel>
@@ -517,10 +517,6 @@ function Show-CaptureInterface {
                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
       <StackPanel>
         <TextBlock Name="Description" Foreground="#22374F" FontSize="15.5" TextWrapping="Wrap" Margin="0,0,0,8" />
-        <Border Name="GuideBox" Background="#EAF2FC" BorderBrush="#9CC0E8" BorderThickness="1" CornerRadius="6"
-                Padding="10,4,10,5" Margin="0,0,0,10" HorizontalAlignment="Left" Visibility="Collapsed">
-          <TextBlock Name="GuideText" Foreground="#174C86" FontSize="13.5" TextWrapping="Wrap" />
-        </Border>
         <StackPanel Name="Messages" />
         <StackPanel Name="SourcePreviews" />
         <StackPanel Name="Cards" />
@@ -587,8 +583,6 @@ function Show-CaptureInterface {
             StepBar = $window.FindName('StepBar')
             Badge = $window.FindName('Badge')
             BadgeText = $window.FindName('BadgeText')
-            GuideBox = $window.FindName('GuideBox')
-            GuideText = $window.FindName('GuideText')
             PromptWatch = [Diagnostics.Stopwatch]::StartNew()
             Heading = $window.FindName('Heading')
             Description = $window.FindName('Description')
@@ -671,8 +665,6 @@ function Show-CaptureInterface {
                                 }
                                 $script:view.Badge.Visibility = 'Visible'
                             }
-                            $script:view.GuideText.Text = [string]$command.GuideText
-                            $script:view.GuideBox.Visibility = $(if ($command.GuideText) { 'Visible' } else { 'Collapsed' })
                             $script:view.Messages.Children.Clear()
                             $script:view.SourcePreviews.Children.Clear()
                             $script:view.DetailItems.Children.Clear()
@@ -785,43 +777,19 @@ $script:CapturePhases = @{
     '4' = @{ Label = '④ 試験後';     Color = '#6A3FA0' }
 }
 
-# ---------------------------------------------------------
-# マニュアルの参照先（画面の「困ったら：マニュアル「…」」）．ここだけで管理する．
-#   Title：マニュアルの項目名（マニュアルを作り直すときは，この名前の項目を作る）
-#   Ref  ：マニュアルのページや項目番号（例 'p.3' '3-1'）．マニュアルで確かめた値だけを書く．空なら出さない．
-#   一覧は docs\new_manual\画面一覧.md にもまとめてある．
-# ---------------------------------------------------------
-$script:CaptureManualTopics = [ordered]@{
-    start         = @{ Title = '試験を始める';             Ref = '' }
-    answer_folder = @{ Title = '解答用フォルダを確認する'; Ref = '' }
-    submit        = @{ Title = '解答を提出する';           Ref = '' }
-    fixes         = @{ Title = '解答の修正案を確認する';   Ref = '' }
-    usb           = @{ Title = 'USBで提出する';            Ref = '' }
-    resubmit      = @{ Title = '再提出する';               Ref = '' }
-    no_submission = @{ Title = '提出せずに終了する';       Ref = '' }
-    finish        = @{ Title = '試験を終了する';           Ref = '' }
-    error         = @{ Title = 'エラーが出た場合';         Ref = '' }
-}
-# 以前の版の -Guide の番号（README の節番号）を項目に読み替える（呼び出し側の互換のため）．
-$script:CaptureGuideAlias = @{
-    '1-1' = 'start'; '1-2' = 'start'; '1-3' = 'start'; '1-4' = 'start'; '1-5' = 'answer_folder'
-    '3-1' = 'fixes'; '3-2' = 'submit'; '3-3' = 'submit'; '3-4' = 'usb'; '3-5' = 'finish'
-    '4-1' = 'submit'; '4-2' = 'usb'; '4-3' = 'resubmit'; '4-4' = 'finish'; '4-5' = 'error'; '4-6' = 'error'
-}
-
-# 起動と提出の流れ．各ステップの段階（①〜④）とマニュアルの項目もここで決める．
+# 起動と提出の流れ．各ステップの段階（①〜④）もここで決める．
 $script:CaptureFlows = @{
     Start = @(
-        @{ Label = '準備の確認'; Phase = '1'; Topic = 'start' }
-        @{ Label = '学籍番号'; Phase = '1'; Topic = 'start' }
-        @{ Label = '撮影開始'; Phase = '1'; Topic = 'start' }
-        @{ Label = '解答用フォルダ'; Phase = '2'; Topic = 'answer_folder' }
+        @{ Label = '準備の確認'; Phase = '1' }
+        @{ Label = '学籍番号'; Phase = '1' }
+        @{ Label = '撮影開始'; Phase = '1' }
+        @{ Label = '解答用フォルダ'; Phase = '2' }
     )
     Submit = @(
-        @{ Label = '提出の準備'; Phase = '3'; Topic = 'submit' }
-        @{ Label = '提出前の確認'; Phase = '3'; Topic = 'submit' }
-        @{ Label = 'USB で提出'; Phase = '3'; Topic = 'usb' }
-        @{ Label = '退出・再提出'; Phase = '3'; Topic = 'finish' }
+        @{ Label = '提出の準備'; Phase = '3' }
+        @{ Label = '提出前の確認'; Phase = '3' }
+        @{ Label = 'USB で提出'; Phase = '3' }
+        @{ Label = '退出・再提出'; Phase = '3' }
     )
 }
 $script:flowName = ''
@@ -848,23 +816,12 @@ function Write-CaptureOperationLog {
     try { & $script:logWriter $Message } catch {}
 }
 
-function Get-CaptureGuideText {
-    param([string]$Topic, [string]$Action)
-    $info = $script:CaptureManualTopics[$Topic]
-    if (-not $info) { return '' }
-    $where = "マニュアル「$($info.Title)」" + $(if ($info.Ref) { "（$($info.Ref)）" } else { '' })
-    if ($Action -eq 'TA') { return "TA を待つ間に読む場所：$where" }
-    return "困ったら：$where"
-}
-
 function Set-CaptureStage {
     param(
         [string]$Title,
         [string]$Description = '',
         [ValidateSet('Normal','Error','Warning','Success')][string]$Tone = 'Normal',   # 処理の状態の色
         [int]$Step = 0,              # 0 は前のステップのまま
-        [string]$Guide = '',         # 'none' で「困ったら」を出さない．以前の番号（'4-3' など）は項目に読み替える
-        [string]$Topic = '',         # マニュアルの項目（$script:CaptureManualTopics のキー）．省略時はステップや状態から決める
         [ValidateSet('','TA','Self')][string]$Action = '',
         [ValidateSet('','1','2','3','4')][string]$Phase = '',   # 省略時はステップから決める（段階の色）
         [string]$Status = '',        # 右上に言葉で出す状態（例「未提出で終了」）
@@ -884,14 +841,10 @@ function Set-CaptureStage {
     if ($Phase -eq '4') { $steps = $null; $index = 0 }      # 試験後はステップを出さない
     if (-not $Action -and $Tone -eq 'Error') { $Action = 'TA' }
     $phaseInfo = $script:CapturePhases[$Phase]
-    if (-not $Topic -and $Guide -and $Guide -ne 'none') { $Topic = [string]$script:CaptureGuideAlias[$Guide] }
-    if (-not $Topic -and ($Tone -eq 'Error' -or $Action -eq 'TA')) { $Topic = 'error' }
-    if (-not $Topic -and $flow -and $index -ge 1 -and $index -le $flow.Count -and $Phase -ne '4') { $Topic = $flow[$index - 1].Topic }
-    $guideText = $(if ($Guide -eq 'none') { '' } else { Get-CaptureGuideText -Topic $Topic -Action $Action })
     $script:stageTitle = $Title
     $script:interface.Commands.Enqueue(@{
         Type = 'Stage'; Title = $Title; Description = $Description; Tone = $Tone
-        Steps = $steps; StepIndex = $index; Action = $Action; GuideText = $guideText
+        Steps = $steps; StepIndex = $index; Action = $Action
         PhaseLabel = $(if ($phaseInfo) { $phaseInfo.Label } else { '' }); PhaseColor = $(if ($phaseInfo) { $phaseInfo.Color } else { '' })
         Status = $Status; Strong = $Strong.IsPresent
     })

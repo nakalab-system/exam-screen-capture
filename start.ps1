@@ -174,18 +174,16 @@ function Stop-WithError {
         [string]$Title,
         [string[]]$Detail = @(),
         [string[]]$Hint = @(),
-        [switch]$SelfFix,
-        [string]$Guide = ''
+        [switch]$SelfFix
     )
-    if ($Guide -eq 'none') { $Guide = '' }      # エラーの画面では「エラーが出た場合」を案内する
     $kind = $(if ($SelfFix) { 'SELF' } else { 'TA' })
     Write-Log "FATAL[$kind]: $Title / 詳細: $(@($Detail | Where-Object { $_ }) -join ' / ') / 案内: $(@($Hint | Where-Object { $_ }) -join ' / ')"
 
     if ($SelfFix) {
-        Set-CaptureStage -Title $Title -Description '次の手順で対処できます．うまくいかないときは，手を挙げて TA を呼んでください．' -Tone Warning -Action Self -Guide $Guide
+        Set-CaptureStage -Title $Title -Description '次の手順で対処できます．うまくいかないときは，手を挙げて TA を呼んでください．' -Tone Warning -Action Self
         Write-CaptureCallout -Tone Warning -Title 'やること' -Lines $Hint
     } else {
-        Set-CaptureStage -Title $Title -Description '手を挙げて TA を呼び，この画面を見せてください．画面は閉じずにそのままにしてください．' -Tone Error -Guide $Guide
+        Set-CaptureStage -Title $Title -Description '手を挙げて TA を呼び，この画面を見せてください．画面は閉じずにそのままにしてください．' -Tone Error
         if (@($Hint | Where-Object { $_ }).Count) { Write-CaptureCallout -Tone Info -Title '補足' -Lines $Hint }
     }
     if ($script:Warnings.Count -gt 0) {
@@ -715,7 +713,7 @@ function New-RecoveryAnswerFolder {
 function Confirm-StartWithoutPreviousImages {
     param([string]$AnswerDir)
 
-    Set-CaptureStage -Title '前回の撮影データを復元できません' -Description 'TA が，前回の提出 USB・回収済みデータ・ごみ箱に ZIP があるか確認してください．' -Tone Warning -Action TA -Guide '4-6'
+    Set-CaptureStage -Title '前回の撮影データを復元できません' -Description 'TA が，前回の提出 USB・回収済みデータ・ごみ箱に ZIP があるか確認してください．' -Tone Warning -Action TA
     if ($AnswerDir) {
         Write-Host '新しく撮影を開始する場合も，現在の解答用フォルダを使用します．'
     } else {
@@ -738,10 +736,10 @@ try {
         $workflowLock = Enter-CaptureWorkflow
     } catch {
         if ($_.Exception.Message -notlike '別の起動画面か提出画面が開いています*') { throw }
-        Stop-WithError -SelfFix -Title '試験システムの画面がすでに開いています' -Guide '4-5' `
+        Stop-WithError -SelfFix -Title '試験システムの画面がすでに開いています' `
             -Detail @($_.Exception.Message) `
             -Hint @(
-                'タスクバーにある「プロ概論実技試験用システム_Windows」の別の画面に切り替えて，そちらの操作を続けてください．',
+                'タスクバーにある「概論試験システム_Ver1.0」の別の画面に切り替えて，そちらの操作を続けてください．',
                 'この画面は「閉じる」で閉じてかまいません．',
                 '別の画面が見つからないときは，手を挙げて TA を呼んでください．'
             )
@@ -859,7 +857,7 @@ try {
         while ($true) {
             Set-CaptureStage -Title '学籍番号を入力する' -Description '下の入力欄に本人の学籍番号（数字8桁）を入れて，「番号を確認する」を押してください．' -Step 2
             if ($inputError) { Write-CaptureCallout -Tone Error -Lines @($inputError) }
-            $inputId = Read-CaptureText -Text '学籍番号（数字8桁．全角で入力しても大丈夫です）' -Continue '番号を確認する' -Back '起動をやめる'
+            $inputId = Read-CaptureText -Text '学籍番号' -Continue '番号を確認する' -Back '起動をやめる'
             if ($null -eq $inputId) { exit 0 }
             $inputId = (ConvertTo-HalfWidth $inputId) -replace '\s', ''
 
@@ -1221,7 +1219,7 @@ try {
         if (-not (Test-Path -LiteralPath $originCapturePath -PathType Leaf)) {
             Stop-WithError -Title 'capture.ps1 が見つかりません．' `
                 -Detail @($originCapturePath) `
-                -Hint @('プロ概論実技試験用システム_Windows フォルダの中身がそろっているか確認してください．')
+                -Hint @('概論試験システム_Ver1.0 フォルダの中身がそろっているか確認してください．')
         }
 
         $launchPath = $secureCapturePath
@@ -1236,7 +1234,7 @@ try {
                     -Detail @($_.Exception.Message) `
                     -Hint @('TA は学校の IT 管理担当にエラーと端末のセキュリティ設定を確認してください．')
             }
-            Add-Warning "キャプチャ本体を AppData にコピーできなかったため，プロ概論実技試験用システム_Windows の capture.ps1 を直接使います（$($_.Exception.Message)）．"
+            Add-Warning "キャプチャ本体を AppData にコピーできなかったため，概論試験システム_Ver1.0 の capture.ps1 を直接使います（$($_.Exception.Message)）．"
             $launchPath = $originCapturePath
         }
 
@@ -1354,7 +1352,7 @@ try {
         Write-CaptureCallout -Tone Info -Title '提出するとき' -Lines @('解答を保存してエディタを閉じ，2_submit.bat を開きます（問題用紙「③ 提出・退室」）．')
         Write-CaptureDetail $answerDir
     } else {
-        Set-CaptureStage -Title $readyTitle -Description '撮影は続いています．解答用フォルダを確認するため，手を挙げて TA を呼んでください．' -Tone Warning -Step 4 -Action TA -Guide '4-6'
+        Set-CaptureStage -Title $readyTitle -Description '撮影は続いています．解答用フォルダを確認するため，手を挙げて TA を呼んでください．' -Tone Warning -Step 4 -Action TA
     }
     if ($freshAfterExit) { Write-CaptureCallout -Tone Warning -Lines @('TA の許可を受け，この時点からの画像を撮影しています．') }
     if ($captureMode -eq 'LIMITED') { Write-CaptureCallout -Tone Warning -Lines @('簡易モードで撮影しています．TA は画面全体が写っていることを確認してください．') }

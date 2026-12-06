@@ -182,7 +182,7 @@ function Wait-ForEditorsToClose {
         }
         if ($reply.Cancelled) {
             Write-Log '提出前の確認で中止'
-            Set-CaptureStage -Title '提出を中止しました' -Description 'まだ提出していません．準備ができたら，もう一度 2_submit.bat を開いてください．' -Guide '4-1'
+            Set-CaptureStage -Title '提出を中止しました' -Description 'まだ提出していません．準備ができたら，もう一度 2_submit.bat を開いてください．'
             Write-CaptureStateCallout
             Wait-CaptureClose
             if ($script:CaptureStopped) { exit 3 }
@@ -249,7 +249,7 @@ function Assert-CaptureReadyForSubmission {
         }
         # 状態ファイルやプロセスを確認できない．1_start.bat は動作中の撮影があればそれを引き継ぐので，開き直しても安全．
         $script:CaptureStateKnown = $false
-        Stop-WithError -SelfFix -Guide '4-5' -Title '撮影が動いていることを確認できません' `
+        Stop-WithError -SelfFix -Title '撮影が動いていることを確認できません' `
             -Detail @('撮影の状態ファイルが見つからないか，記録されたプロセスが終了しています．') `
             -Hint @(
                 'この画面を閉じて，1_start.bat を開いてください．撮影が止まっていれば再開し，動いていればそのまま引き継ぎます（前の撮影画像は残っています）．',
@@ -329,18 +329,16 @@ function Stop-WithError {
         [string[]]$Detail = @(),
         [string[]]$Hint = @(),
         [string[]]$Items = @(),
-        [switch]$SelfFix,
-        [string]$Guide = ''
+        [switch]$SelfFix
     )
-    if ($Guide -eq 'none') { $Guide = '' }      # エラーの画面では「エラーが出た場合」を案内する
     $kind = $(if ($SelfFix) { 'SELF' } else { 'TA' })
     Write-Log ("FATAL[$kind]: $Title / 項目: $(@($Items | Where-Object { $_ }) -join ' / ')" +
         " / 詳細: $(@($Detail | Where-Object { $_ }) -join ' / ') / 案内: $(@($Hint | Where-Object { $_ }) -join ' / ')")
 
     if ($SelfFix) {
-        Set-CaptureStage -Title $Title -Description '次の手順で対処できます．うまくいかないときは，手を挙げて TA を呼んでください．' -Tone Warning -Action Self -Guide $Guide
+        Set-CaptureStage -Title $Title -Description '次の手順で対処できます．うまくいかないときは，手を挙げて TA を呼んでください．' -Tone Warning -Action Self
     } else {
-        Set-CaptureStage -Title $Title -Description '手を挙げて TA を呼び，この画面を見せてください．画面は閉じずにそのままにしてください．' -Tone Error -Guide $Guide
+        Set-CaptureStage -Title $Title -Description '手を挙げて TA を呼び，この画面を見せてください．画面は閉じずにそのままにしてください．' -Tone Error
     }
     Write-CaptureStateCallout
     if (@($Items | Where-Object { $_ }).Count) { Write-CaptureCallout -Tone Error -Title '直す必要がある項目' -Lines @($Items | ForEach-Object { "・$_" }) }
@@ -667,7 +665,7 @@ function Read-SubmissionTaAction {
     if ($null -eq $pin) { return }
     $pin.Dispose()
     Write-Log 'TA 用の操作を認証'
-    Set-CaptureStage -Title 'TA 用の操作' -Description '必要な操作を選んでください．' -Tone Warning -Guide 'none'
+    Set-CaptureStage -Title 'TA 用の操作' -Description '必要な操作を選んでください．' -Tone Warning
     $choicesWithBack = [ordered]@{ back = '提出画面に戻る' }
     foreach ($choice in $Choices.GetEnumerator()) { $choicesWithBack[$choice.Key] = $choice.Value }
     return (Read-CaptureChoice -Text '' -Choices $choicesWithBack)
@@ -1700,7 +1698,7 @@ function Read-SubmissionFixPrompt {
 
 function Open-SubmissionFolderForRepair {
     param([string]$AnswerDir, [string]$SessionDir)
-    Set-CaptureStage -Title '自分で解答を修正する' -Description '開いた解答用フォルダで解答を直して保存し，エディタを閉じてから「再確認」を押してください．' -Step 2 -Guide '3-1'
+    Set-CaptureStage -Title '自分で解答を修正する' -Description '開いた解答用フォルダで解答を直して保存し，エディタを閉じてから「再確認」を押してください．' -Step 2
     Write-CaptureCallout -Tone Info -Title '解答ファイルの決まり' -Lines @(
         '名前は「学籍番号8桁_月日4桁_問題番号2桁」（例 99990001_1203_01.py）．',
         '解答用フォルダの直下（中のフォルダではなく，すぐ下）に置きます．',
@@ -1907,7 +1905,7 @@ function Invoke-SubmissionFixes {
             Write-Log "修正失敗: $($fix.Label) / $($_.Exception.Message)"
             if ($script:AnswerBackupKept) {
                 # 置き換えの途中で止まり，控えを残した．解答の中身が確かでないので，提出には進ませない．
-                Stop-WithError -Title '自動修正が途中で止まりました' -Guide '4-6' `
+                Stop-WithError -Title '自動修正が途中で止まりました' `
                     -Detail @($_.Exception.Message, "残した控え: $script:AnswerBackupKept", "対象: $($fix.Source)") `
                     -Hint @(
                         '解答の控えを残しています（場所は「TA・教員向けの詳細」の「残した控え」）．TA と解答ファイルの中身を確認してください．',
@@ -2049,7 +2047,7 @@ function Copy-AnswerFolderToUsb {
     return $dest
 }
 
-function Show-ManualUsbGuide {
+function Show-ManualUsbSteps {
     param([string]$AnswerDir, [string]$FolderName)
     try {
         Start-Process -FilePath (Join-Path $env:WINDIR 'explorer.exe') `
@@ -2346,7 +2344,7 @@ function Confirm-SessionExit {
     $title = '退出の確認'
     if ($RetainPrevious) { $title = '前回の提出で退出する' }
     $script:ShowUsbResult = $false
-    Set-CaptureStage -Title $title -Description '教室のスクリーンに自分の提出が表示されていることを確認してから，「退出を確定する」を押してください．' -Step 4 -Topic $(if ($RetainPrevious) { 'resubmit' } else { 'finish' })
+    Set-CaptureStage -Title $title -Description '教室のスクリーンに自分の提出が表示されていることを確認してから，「退出を確定する」を押してください．' -Step 4
     Write-CaptureCallout -Tone Warning -Title '退出を確定すると元に戻せません' -Lines @(
         '撮影が終了し，この日の試験は終わりです．',
         'あとから解答を直したり再開したりするには，TA の許可が必要になります．'
@@ -2414,7 +2412,7 @@ function Remove-PreviousSubmissionZips {
     try {
         Remove-CaptureResubmissionZips -FolderName $FolderName -AnswerDir $AnswerDir -State $script:ActiveWorkflow
     } catch {
-        Stop-WithError -SelfFix -Guide '4-3' -Title '前回の提出 ZIP を片付けられませんでした' -Detail @($_.Exception.Message) -Hint @(
+        Stop-WithError -SelfFix -Title '前回の提出 ZIP を片付けられませんでした' -Detail @($_.Exception.Message) -Hint @(
             '解答用フォルダの ZIP を開いているウィンドウ（エクスプローラーや ZIP の中身の表示）を閉じてください．',
             'この画面を閉じて，2_submit.bat をもう一度開いてください．',
             '同じ表示がもう一度出たら，手を挙げて TA を呼んでください．'
@@ -2458,7 +2456,7 @@ function Read-AfterSubmissionAction {
                 $script:ShowUsbResult = $false
                 if ($state.latest) {
                     # USB で提出済み（回収あり）→ もう一度提出すると減点の対象になる．
-                    Set-CaptureStage -Title '再提出の準備を始めますか？' -Description '解答を直してもう一度提出する場合だけ進んでください．' -Tone Warning -Step 4 -Guide '4-3'
+                    Set-CaptureStage -Title '再提出の準備を始めますか？' -Description '解答を直してもう一度提出する場合だけ進んでください．' -Tone Warning -Step 4
                     Write-CaptureCallout -Tone Warning -Title '再提出すると減点されます' -Lines @(
                         '2 回目以降の提出は 1 回につき 5% 減点されます．採点するのは最後の提出です．',
                         '解答用フォルダから前回の提出 ZIP を片付け，撮影を続けます．',
@@ -2467,7 +2465,7 @@ function Read-AfterSubmissionAction {
                     $question = '前回の提出 ZIP を片付けて，再提出の準備を始めますか？'
                 } else {
                     # USB へのコピーが終わっていない ZIP の作り直し．提出回数には数えない．
-                    Set-CaptureStage -Title '提出用 ZIP を作り直しますか？' -Description 'USB へのコピーが終わっていないので，まだ提出は完了していません．' -Tone Warning -Step 4 -Guide '4-2'
+                    Set-CaptureStage -Title '提出用 ZIP を作り直しますか？' -Description 'USB へのコピーが終わっていないので，まだ提出は完了していません．' -Tone Warning -Step 4
                     Write-CaptureCallout -Tone Info -Title '作り直しの流れ' -Lines @(
                         '解答用フォルダから作成済みの提出 ZIP を片付け，撮影を続けます．',
                         '解答を確認して保存したら，2_submit.bat を開いて「提出前の確認」からやり直します．'
@@ -2487,7 +2485,7 @@ function Read-AfterSubmissionAction {
                 try {
                     Open-CaptureAnswerFolder -Path $AnswerDir -SessionDir $SessionDir
                 } catch {
-                    Set-CaptureStage -Title '提出し直す準備ができました' -Description '解答を直して保存し，エディタを閉じてから 2_submit.bat を開いてください．' -Tone Success -Guide '4-3'
+                    Set-CaptureStage -Title '提出し直す準備ができました' -Description '解答を直して保存し，エディタを閉じてから 2_submit.bat を開いてください．' -Tone Success
                     Write-CaptureCallout -Tone Warning -Lines @("フォルダを自動で開けませんでした．エクスプローラーで次のフォルダを開いてください：$AnswerDir")
                     Wait-CaptureClose
                 }
@@ -2642,7 +2640,7 @@ function Invoke-UsbStep {
 
         if ($key -eq 'keep') {
             Exit-KeepingSubmission
-            if ($manual) { Show-ManualUsbGuide -AnswerDir $AnswerDir -FolderName $FolderName }
+            if ($manual) { Show-ManualUsbSteps -AnswerDir $AnswerDir -FolderName $FolderName }
             else {
                 & $showUsbWait
                 $lastSig = '(restart)'
@@ -2651,7 +2649,7 @@ function Invoke-UsbStep {
         }
         if ($key -eq 'cancel') {
             # 押し間違いで提出が終わったと思い込まないよう，強めに確認する．
-            Set-CaptureStage -Title 'USB に入れずに終わりますか？' -Description 'まだ提出は完了していません．' -Tone Warning -Guide '4-2'
+            Set-CaptureStage -Title 'USB に入れずに終わりますか？' -Description 'まだ提出は完了していません．' -Tone Warning
             Write-CaptureCallout -Tone Warning -Title 'USB に入れないと提出になりません' -Lines @(
                 '提出用 ZIP は解答用フォルダにできています．',
                 'あとで USB に入れる場合は，2_submit.bat を開き直して TA を呼んでください．'
@@ -2659,14 +2657,14 @@ function Invoke-UsbStep {
             if (-not (Read-CaptureConfirmation -Text 'USB に入れずに，この画面を終わりますか？' -Confirm 'USB に入れずに終わる' -Back 'USB の提出に戻る' -Caution)) {
                 if ($manual) {
                     Set-CaptureStage -Title 'USB へ自分でコピーする' -Description 'TA と一緒に，表示されたファイルをコピーしてください．' -Step 3
-                    Show-ManualUsbGuide -AnswerDir $AnswerDir -FolderName $FolderName
+                    Show-ManualUsbSteps -AnswerDir $AnswerDir -FolderName $FolderName
                 } else {
                     & $showUsbWait
                     $lastSig = '(restart)'
                 }
                 continue
             }
-            Set-CaptureStage -Title 'USB へのコピーを中止しました' -Description 'まだ提出は完了していません．' -Tone Warning -Guide '4-2'
+            Set-CaptureStage -Title 'USB へのコピーを中止しました' -Description 'まだ提出は完了していません．' -Tone Warning
             Write-CaptureCallout -Tone Warning -Lines @(
                 'TA に提出する前に，USB に解答用フォルダが',
                 "フォルダごと（$FolderName）入っていることを必ず確かめてください．"
@@ -2679,7 +2677,7 @@ function Invoke-UsbStep {
             # 自分でコピーする間は自動で触らない（コピー中に確認・作り直しをしないため）
             $manual = $true
             Set-CaptureStage -Title 'USB へ自分でコピーする' -Description 'TA と一緒に，表示されたファイルをコピーしてください．' -Step 3
-            Show-ManualUsbGuide -AnswerDir $AnswerDir -FolderName $FolderName
+            Show-ManualUsbSteps -AnswerDir $AnswerDir -FolderName $FolderName
             Write-Log 'USB: 手動コピーを選択'
             continue
         }
@@ -2941,7 +2939,7 @@ function Show-NoSubmissionScanError {
         state_unreadable = '試験の記録を確認できません'
     }[[string]$Result.Code]
     if (-not $title) { $title = '解答用フォルダの中身を確認できません' }
-    Stop-WithError -Title $title -Guide 'none' -Detail @("区分: $($Result.Code)", $Result.Reason, "解答用フォルダ: $AnswerDir") `
+    Stop-WithError -Title $title -Detail @("区分: $($Result.Code)", $Result.Reason, "解答用フォルダ: $AnswerDir") `
         -Hint @('試験は終了していません．撮影したデータも消していません．', 'TA が解答用フォルダと記録を確認します．')
 }
 
@@ -3049,12 +3047,12 @@ function Invoke-NoSubmissionExit {
     $identity = Get-CaptureProcessIdentity -SessionDir $SessionDir -ScriptPaths $TargetPaths
     if ($identity.State -ne 'Running') {
         Write-Log "未提出終了を取りやめ: 撮影プロセスを特定できない / $($identity.State) / $($identity.Reason)"
-        Stop-WithError -Title '撮影の状態を確認できません' -Guide 'none' -Detail @($identity.Reason) `
+        Stop-WithError -Title '撮影の状態を確認できません' -Detail @($identity.Reason) `
             -Hint @('試験は終了していません．TA が撮影の状態を確認します．')
     }
     $watch = Start-AnswerFolderWatch -AnswerDir $AnswerDir
     if (-not $watch) {
-        Stop-WithError -Title '解答用フォルダの中身を確認できません' -Guide 'none' -Detail @('解答用フォルダの見張りを始められない') `
+        Stop-WithError -Title '解答用フォルダの中身を確認できません' -Detail @('解答用フォルダの見張りを始められない') `
             -Hint @('試験は終了していません．TA が解答用フォルダを確認します．')
     }
     $imageCount = Get-SessionImageCount -SessionDir $SessionDir -StudentId $StudentId
@@ -3068,7 +3066,7 @@ function Invoke-NoSubmissionExit {
     } catch {
         [void](Stop-AnswerFolderWatch $watch)
         Write-Log "未提出終了: 記録を書けない / $($_.Exception.Message)"
-        Stop-WithError -Title '試験の終了を記録できませんでした' -Guide 'none' -Detail @($_.Exception.Message, "記録: $recordPath") `
+        Stop-WithError -Title '試験の終了を記録できませんでした' -Detail @($_.Exception.Message, "記録: $recordPath") `
             -Hint @('試験は終了していません．TA が記録の場所を確認します．')
     }
 
@@ -3096,7 +3094,7 @@ function Invoke-NoSubmissionExit {
         $why = "撮影中であることを確認できない（STATE=$(if ($liveNow) { $liveNow.STATE } else { 'なし' })）"
         try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'cancelled' -Data @{ why = $why } } catch {}
         Write-Log "未提出終了を取りやめ（目印の直前）: $why"
-        Stop-WithError -Title '撮影の状態を確認できません' -Guide 'none' -Detail @($why) `
+        Stop-WithError -Title '撮影の状態を確認できません' -Detail @($why) `
             -Hint @('試験は終了していません．TA が撮影の状態を確認します．')
     }
 
@@ -3106,7 +3104,7 @@ function Invoke-NoSubmissionExit {
         [void](Stop-AnswerFolderWatch $watch)
         Write-Log "未提出終了: 退出の目印を書けない / $($_.Exception.Message)"
         try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'cancelled' -Data @{ why = "退出の目印を書けない: $($_.Exception.Message)" } } catch {}
-        Stop-WithError -Title '試験の終了を記録できませんでした' -Guide 'none' -Detail @($_.Exception.Message, "記録: $recordPath") `
+        Stop-WithError -Title '試験の終了を記録できませんでした' -Detail @($_.Exception.Message, "記録: $recordPath") `
             -Hint @('試験は終了していません．TA が記録の場所を確認します．')
     }
 
@@ -3115,7 +3113,7 @@ function Invoke-NoSubmissionExit {
     if (-not $stop.Stopped) {
         [void](Stop-AnswerFolderWatch $watch)
         try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'stop_failed' -Data @{ capture_pid = $identity.ProcessId; why = $stop.Reason } } catch {}
-        Stop-WithError -Title '撮影を止められませんでした' -Guide 'none' `
+        Stop-WithError -Title '撮影を止められませんでした' `
             -Detail @("撮影のプロセス: PID=$($identity.ProcessId)（$($stop.Reason)）", "記録: $recordPath", "撮影データ: $SessionDir") `
             -Hint @('未提出での終了の記録は残っています．撮影の停止を TA が確認します．', '撮影した画像は消していません．')
     }
@@ -3138,7 +3136,7 @@ function Invoke-NoSubmissionExit {
             Write-Log "未提出終了: 競合の記録を書けない / $($_.Exception.Message)"
         }
         Write-Log "未提出終了: 解答ファイルとの競合 / $($why -join ' / ')"
-        Stop-WithError -Title '解答ファイルが見つかりました' -Guide 'none' -Detail @($why + @("記録: $recordPath")) `
+        Stop-WithError -Title '解答ファイルが見つかりました' -Detail @($why + @("記録: $recordPath")) `
             -Hint @('撮影は止まりましたが，未提出での終了は完了していません．', '解答ファイルは消していません．TA が確認し，必要なら 1_start.bat から再開を許可します．')
     }
     $why = & $conflict (Find-AnswerLikeFiles -Root $AnswerDir) $null '停止後'
@@ -3155,7 +3153,7 @@ function Invoke-NoSubmissionExit {
     } catch {
         [void](Stop-AnswerFolderWatch $watch)
         Write-Log "未提出終了: 撮影は止まったが記録を書けない / $($_.Exception.Message)"
-        Stop-WithError -Title '終了の記録を保存できませんでした' -Guide 'none' `
+        Stop-WithError -Title '終了の記録を保存できませんでした' `
             -Detail @($_.Exception.Message, "記録: $recordPath", "撮影データ（消していない）: $SessionDir（$afterCount 枚）") `
             -Hint @('撮影は止まりましたが，未提出での終了は完了と記録されていません．TA が記録を確認します．')
     }
@@ -3170,14 +3168,14 @@ function Invoke-NoSubmissionExit {
         Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'completed' -Data @{ image_count = $afterCount; forced_stop = $stop.Forced }
     } catch {
         Write-Log "未提出終了: 撮影は止まったが完了の記録を書けない / $($_.Exception.Message)"
-        Stop-WithError -Title '終了の記録を保存できませんでした' -Guide 'none' `
+        Stop-WithError -Title '終了の記録を保存できませんでした' `
             -Detail @($_.Exception.Message, "記録: $recordPath", "撮影データ（消していない）: $SessionDir（$afterCount 枚）") `
             -Hint @('撮影は止まりましたが，未提出での終了は完了と記録されていません．TA が記録を確認します．')
     }
     Write-Log "未提出終了: 完了 / 学籍番号 $StudentId / 撮影画像 $afterCount 枚（消していない） / 強制停止=$($stop.Forced)"
 
     Set-CaptureStage -Title '今日の試験は終了です' -Description '操作が終わりました．TAに申告して退出してください．' `
-        -Phase '4' -Status '未提出で終了' -Strong -Topic 'no_submission'
+        -Phase '4' -Status '未提出で終了' -Strong
     Write-CaptureCallout -Tone Info -Title '補足' -Lines @('Wi-Fi・Bluetoothは教室を出てからONにしてください．')
     Write-CaptureDetail "未提出で終了 / 学籍番号 $StudentId / $(Get-NowText 'yyyy-MM-dd HH:mm:ss')"
     Write-CaptureDetail "撮影データ（消していない）: $SessionDir（$afterCount 枚）"
@@ -3199,10 +3197,10 @@ try {
         $workflowLock = Enter-CaptureWorkflow
     } catch {
         if ($_.Exception.Message -notlike '別の起動画面か提出画面が開いています*') { throw }
-        Stop-WithError -SelfFix -Title '試験システムの画面がすでに開いています' -Guide '4-5' `
+        Stop-WithError -SelfFix -Title '試験システムの画面がすでに開いています' `
             -Detail @($_.Exception.Message) `
             -Hint @(
-                'タスクバーにある「プロ概論実技試験用システム_Windows」の別の画面に切り替えて，そちらの操作を続けてください．',
+                'タスクバーにある「概論試験システム_Ver1.0」の別の画面に切り替えて，そちらの操作を続けてください．',
                 'この画面は「閉じる」で閉じてかまいません．',
                 '別の画面が見つからないときは，手を挙げて TA を呼んでください．'
             )
@@ -3230,7 +3228,7 @@ try {
     if ($sessionDirs.Count -eq 0) {
         $script:CaptureStopped = $true
         $script:CaptureStateKnown = $true
-        Stop-WithError -SelfFix -Guide '1-1' -Title "今日（$todayStr）の撮影の記録が見つかりません" -Hint @(
+        Stop-WithError -SelfFix -Title "今日（$todayStr）の撮影の記録が見つかりません" -Hint @(
             'この画面を閉じて，先に 1_start.bat を開き，撮影を開始（または再開）してください．',
             '撮影を始めていたのにこの表示が出たときは，手を挙げて TA を呼んでください．'
         )
@@ -3274,7 +3272,7 @@ try {
     $script:CaptureStateKnown = (-not $initialLive) -or ($initialLive.STATE -eq 'RUNNING')
     $script:ActiveWorkflow = Get-CaptureWorkflow $expectedName
     if ([IO.File]::Exists((Get-CaptureResumeMarker $expectedName)) -and -not [IO.File]::Exists((Get-CaptureExitMarker $expectedName))) {
-        Stop-WithError -Title 'TA の許可による再開が終わっていません' -Guide 'none' `
+        Stop-WithError -Title 'TA の許可による再開が終わっていません' `
             -Detail @("再開中の目印: $(Get-CaptureResumeMarker $expectedName)") `
             -Hint @('撮影の再開を確かめられないまま止まっています．TA と 1_start.bat を開き，もう一度再開を許可してください．')
     }
@@ -3283,7 +3281,7 @@ try {
             $noSubmissionState = '記録を読めない'
             try { $noSubmissionState = [string](Get-CaptureNoSubmissionRecord $expectedName).state } catch { Write-Log "未提出終了の記録を読めない: $($_.Exception.Message)" }
             if ($noSubmissionState -eq 'completed') {
-                Stop-WithError -Title '未提出で試験を終了しています' -Guide 'none' `
+                Stop-WithError -Title '未提出で試験を終了しています' `
                     -Detail @("未提出終了の記録: $(Get-CaptureNoSubmissionPath $expectedName)（状態 $noSubmissionState）") `
                     -Hint @('提出や再開には TA の許可が必要です．', 'TA は 1_start.bat から TA 用 USB と PIN で再開を許可できます．')
             }
@@ -3292,7 +3290,7 @@ try {
             $stopHint = $(if ($noSubmissionState -in 'stop_failed', 'requested', '記録を読めない', '') {
                 '撮影が止まっていない可能性があります．上部のバーが残っていないか TA が確認します．'
             } else { '撮影は止まっています．' })
-            Stop-WithError -Title '未提出での終了が完了していません' -Guide 'none' `
+            Stop-WithError -Title '未提出での終了が完了していません' `
                 -Detail @("未提出終了の記録: $(Get-CaptureNoSubmissionPath $expectedName)（状態 $noSubmissionState）") `
                 -Hint @("試験の終了は確定していません．$stopHint", 'TA が記録と解答用フォルダを確認し，1_start.bat から再開を許可します．')
         }
@@ -3417,7 +3415,7 @@ try {
                 $keptCopies = @(Get-ChildItem -LiteralPath $answerDir -File -Force -ErrorAction Stop |
                     Where-Object { $_.Name -match '^\.incoming_[0-9a-f]{32}\.(bak|undo)$' })
             } catch {
-                Stop-WithError -Title '解答用フォルダの中身を確認できません' -Guide '4-6' `
+                Stop-WithError -Title '解答用フォルダの中身を確認できません' `
                     -Detail @("解答用フォルダ: $answerDir", $_.Exception.Message) `
                     -Hint @('解答用フォルダを開いているアプリやセキュリティ設定を TA が確認します．')
             }
@@ -3431,7 +3429,7 @@ try {
                     $keptCopies += @(Get-Item -LiteralPath $reviewMarker -Force -ErrorAction Stop)
                 }
             } catch {
-                Stop-WithError -Title '自動修正の記録を確認できません' -Guide '4-6' `
+                Stop-WithError -Title '自動修正の記録を確認できません' `
                     -Detail @("記録フォルダ: $markerDir", $_.Exception.Message) `
                     -Hint @('TA が記録フォルダを確認します．')
             }
@@ -3450,7 +3448,7 @@ try {
                         "控え: $($copy.FullName)（$($copy.LastWriteTime.ToString('HH:mm:ss'))）"
                     }
                 })
-                Stop-WithError -Title '自動修正のときに残した解答の控えがあります' -Guide '4-6' `
+                Stop-WithError -Title '自動修正のときに残した解答の控えがあります' `
                     -Detail $keptDetail `
                     -Hint @(
                         'どの内容を提出するか，TA と解答ファイルと控え（場所は「TA・教員向けの詳細」）を見比べて決めてください．',
@@ -3526,7 +3524,7 @@ try {
                 'q' {
                     if (Read-CaptureConfirmation -Text '撮影を続けたまま，この提出操作をやめますか？' -Confirm '提出をやめる' -Back '確認に戻る') {
                         Write-Log '提出前の確認で中止'
-                        Set-CaptureStage -Title '提出を中止しました' -Description 'まだ提出していません．提出するときは，もう一度 2_submit.bat を開いてください．' -Guide '4-1'
+                        Set-CaptureStage -Title '提出を中止しました' -Description 'まだ提出していません．提出するときは，もう一度 2_submit.bat を開いてください．'
                         Write-CaptureStateCallout
                         Wait-CaptureClose
                         exit 2
@@ -3570,7 +3568,7 @@ try {
         $finalErrors = @($finalCheck.Issues | Where-Object { $_.Level -eq 'NG' })
         if ($finalErrors.Count -gt 0) {
             # 確認画面のあとに解答が変わった（エディタで保存した等）．学生が直せる．
-            Stop-WithError -SelfFix -Guide '3-3' -Title '提出前の確認のあとで，解答用フォルダが変わりました' `
+            Stop-WithError -SelfFix -Title '提出前の確認のあとで，解答用フォルダが変わりました' `
                 -Items @($finalErrors | ForEach-Object { $_.Text }) `
                 -Hint @('上の項目を直して保存し，エディタを閉じてください．', 'この画面を閉じて，もう一度 2_submit.bat を開いてください．')
         }

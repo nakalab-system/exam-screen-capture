@@ -1,4 +1,4 @@
-﻿# プロ概論実技試験用システム_Windows の起動・提出が共有する状態．撮影本体は AppData のセッションだけを参照する．
+﻿# 概論試験システム_Ver1.0 の起動・提出が共有する状態．撮影本体は AppData のセッションだけを参照する．
 
 function Get-WorkflowDirectory {
     param([string]$FolderName)
@@ -521,7 +521,7 @@ function Read-CaptureTaApproval {
     if (-not $waitForShortcut -and -not @(Get-CaptureTaPfxPaths).Count) { return }
 
     while ($true) {
-        Set-CaptureStage -Title $Title -Description $Description -Tone Warning -Action TA -Guide '4-6'
+        Set-CaptureStage -Title $Title -Description $Description -Tone Warning -Action TA
         if ($failed) { Write-CaptureCallout -Tone Error -Lines @($failed) }
         if ($waitForShortcut) {
             $action = Read-CaptureChoice -Text '' -Choices ([ordered]@{ back = $Back }) -AllowTaShortcut

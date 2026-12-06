@@ -1,0 +1,7 @@
+# Windows 用の起動ファイル（.bat）は，通常のチェックアウトで改行を CRLF にする．
+# なお .bat は ASCII のみ・ラベルなしで作ってあり，LF 改行で配られても起動する．
+*.bat text eol=crlf
+*.cmd text eol=crlf
+# PowerShell は UTF-8（BOM 付き）のまま，改行も変換しない．
+*.ps1 -text
+*.psm1 -text

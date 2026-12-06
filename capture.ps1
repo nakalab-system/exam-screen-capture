@@ -2,12 +2,12 @@
 
 # =========================================================
 # 画面キャプチャ本体（start.ps1 から非表示で起動される）
-#   版: 2026.12.05o
+#   版: 2026.12.06e
 #   ・バーの文字色は緑
 #   ・バーに解答用フォルダの場所を表示し，フォルダが消えたら赤で警告
 #   ・C# の部品（Add-Type）が使えない PC では，TA の承認後に簡易モードで撮影する
 # =========================================================
-$script:CaptureVersion = '2026.12.05o'
+$script:CaptureVersion = '2026.12.06e'
 
 function Get-NowText {
     param([string]$Format)
@@ -521,7 +521,9 @@ try {
         }
         $script:examChallenge = [string]$exam.challenge
     }
-    $script:examBarSuffix = ''
+    # 試験コードはバーの末尾に出す（学籍番号と時刻は先頭のまま．試験後の検査はその部分を読む）．
+    # 未設定のときも「未設定」と出し，表示がないことを正常に見せない．
+    $script:examBarSuffix = ' ｜ 試験コード: 未設定'
     if ($script:examChallenge) { $script:examBarSuffix = " ｜ 試験コード: $script:examChallenge" }
 
     # -----------------------------------------------------
@@ -594,8 +596,22 @@ try {
         if ($null -ne $script:lastCaptureTime) {
             $timeText = $script:lastCaptureTime.ToString('HH:mm:ss', [Globalization.CultureInfo]::InvariantCulture)
         }
-        return ("[{0}] 試験中: {1}枚 ({2}) ｜ 保存先: {3}{4}" -f
-            $script:studentId, $script:captureCount, $timeText, $script:placeLabel, $script:examBarSuffix)
+        $place = $script:placeLabel
+        $text = "[{0}] 試験中: {1}枚 ({2}) ｜ 保存先: {3}{4}" -f $script:studentId, $script:captureCount, $timeText, $place, $script:examBarSuffix
+        # 画面の幅に収まらないときは，保存先の名前だけを短くする（学籍番号・枚数・時刻・試験コードは削らない）．
+        try {
+            $limit = [Windows.Forms.Screen]::PrimaryScreen.Bounds.Width - 40
+            while ($place.Length -gt 6 -and [Windows.Forms.TextRenderer]::MeasureText($text, $script:barFont).Width -gt $limit) {
+                $place = $place.Substring(0, $place.Length - 2) + '…'
+                $place = $place.Replace('……', '…')
+                $text = "[{0}] 試験中: {1}枚 ({2}) ｜ 保存先: {3}{4}" -f $script:studentId, $script:captureCount, $timeText, $place, $script:examBarSuffix
+            }
+            if ([Windows.Forms.TextRenderer]::MeasureText($text, $script:barFont).Width -gt $limit) {
+                # それでも収まらなければ保存先の欄を省く（保存先は起動画面と提出画面にも出る）．
+                $text = "[{0}] 試験中: {1}枚 ({2}){3}" -f $script:studentId, $script:captureCount, $timeText, $script:examBarSuffix
+            }
+        } catch {}
+        return $text
     }
 
     # -----------------------------------------------------

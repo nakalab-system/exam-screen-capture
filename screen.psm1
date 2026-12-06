@@ -44,12 +44,14 @@ function Show-CaptureInterface {
     $script:view = $null
     $script:channel = $Channel
 
-    # 色の意味はマニュアル 0「画面の見かた」と同じ．青=案内・通常 緑=成功・次へ 橙=注意・自分で対処 赤=危険・TA を呼ぶ
+    # 処理の状態の色（ヘッダーの帯・枠・右上の表示）．青=案内・通常 緑=成功 黄=注意・自分で対処 赤=危険・エラー・TA を呼ぶ
+    # 段階の色（問題用紙の ① 青 ② 緑 ③ オレンジ ④ 紫）は左上の段階表示とステップにだけ使い，状態の色とは混ぜない．
+    # 注意は黄（琥珀色）にして，③ のオレンジと見分けられるようにする．
     $script:palette = @{
         Normal  = @{ Accent = '#2F6FB5'; Back = '#FFFFFF'; Heading = '#182D48'; Soft = '#EAF2FC'; Text = '#174C86'; Step = '#1F5FA8' }
         Info    = @{ Accent = '#2F6FB5'; Back = '#FFFFFF'; Heading = '#174C86'; Soft = '#EAF2FC'; Text = '#1D3F66'; Step = '#1F5FA8' }
         Success = @{ Accent = '#1E8A57'; Back = '#EEF9F2'; Heading = '#126749'; Soft = '#E3F4EA'; Text = '#145C3B'; Step = '#1E7F4F' }
-        Warning = @{ Accent = '#D9822B'; Back = '#FFF6E8'; Heading = '#7A4A00'; Soft = '#FFF1DC'; Text = '#5E3A00'; Step = '#C46F17' }
+        Warning = @{ Accent = '#E0A10B'; Back = '#FFF9E3'; Heading = '#6B4E00'; Soft = '#FFF4D2'; Text = '#4F3A00'; Step = '#9A6700' }
         Error   = @{ Accent = '#C62F35'; Back = '#FDEEEE'; Heading = '#9C2429'; Soft = '#FBE3E4'; Text = '#7A1D1D'; Step = '#B3261E' }
     }
 
@@ -105,14 +107,30 @@ function Show-CaptureInterface {
     }
 
     function Update-ScreenSteps {
-        # 「今どこにいるか」を ✓ 済み／現在／これから で示す．
-        param([object[]]$Steps, [int]$Index, [string]$Tone)
+        # 先頭にフェーズ（問題用紙の ①〜④ と同じ色・番号・名前），続けて「今どこにいるか」を ✓ 済み／現在／これから で示す．
+        # フェーズの色はステップの「現在」にだけ使い，成功・注意・エラーの色（ヘッダーの帯・枠）とは分ける．
+        param([object[]]$Steps, [int]$Index, [string]$PhaseLabel, [string]$PhaseColor)
         $bar = $script:view.StepBar
         $bar.Children.Clear()
-        if (-not $Steps -or $Index -lt 1) { $bar.Visibility = 'Collapsed'; return }
+        if (-not $PhaseLabel -and (-not $Steps -or $Index -lt 1)) { $bar.Visibility = 'Collapsed'; return }
         $bar.Visibility = 'Visible'
-        $current = $script:palette[$Tone]
-        if (-not $current) { $current = $script:palette.Normal }
+        if (-not $PhaseColor) { $PhaseColor = '#1F5FA8' }
+        if ($PhaseLabel) {
+            $chip = New-Object System.Windows.Controls.Border
+            $chip.CornerRadius = [System.Windows.CornerRadius]::new(4)
+            $chip.Padding = [System.Windows.Thickness]::new(10, 2, 10, 3)
+            $chip.Margin = [System.Windows.Thickness]::new(0, 0, 12, 4)
+            $chip.Background = $PhaseColor
+            $chipText = New-Object System.Windows.Controls.TextBlock
+            $chipText.Text = $PhaseLabel
+            $chipText.FontSize = 13
+            $chipText.FontWeight = 'Bold'
+            $chipText.Foreground = '#FFFFFF'
+            $chip.Child = $chipText
+            [System.Windows.Automation.AutomationProperties]::SetName($chip, "いまの段階 $PhaseLabel")
+            [void]$bar.Children.Add($chip)
+        }
+        if (-not $Steps -or $Index -lt 1) { return }
         for ($i = 0; $i -lt $Steps.Count; $i++) {
             $number = $i + 1
             $pill = New-Object System.Windows.Controls.Border
@@ -122,13 +140,14 @@ function Show-CaptureInterface {
             $label = New-Object System.Windows.Controls.TextBlock
             $label.FontSize = 12.5
             if ($number -lt $Index) {
-                $pill.Background = '#E3F4EA'; $label.Foreground = '#145C3B'
+                $pill.Background = '#EDF1F5'; $label.Foreground = '#3C4C60'
                 $label.Text = "✓ $($Steps[$i])"; $state = '完了'
             } elseif ($number -eq $Index) {
-                $pill.Background = $current.Step; $label.Foreground = '#FFFFFF'; $label.FontWeight = 'Bold'
+                $pill.Background = $PhaseColor; $label.Foreground = '#FFFFFF'; $label.FontWeight = 'Bold'
                 $label.Text = "$number. $($Steps[$i])"; $state = '現在'
             } else {
-                $pill.Background = '#EDF1F5'; $label.Foreground = '#5D6E82'
+                $pill.Background = '#FFFFFF'; $pill.BorderBrush = '#D5DDE6'; $pill.BorderThickness = [System.Windows.Thickness]::new(1)
+                $label.Foreground = '#6A7A8C'
                 $label.Text = "$number. $($Steps[$i])"; $state = 'これから'
             }
             [System.Windows.Automation.AutomationProperties]::SetName($pill, "ステップ $number / $($Steps.Count) $($Steps[$i]) $state")
@@ -254,8 +273,10 @@ function Show-CaptureInterface {
             Primary { $button.Background = '#1F5FA8'; $button.BorderBrush = '#1F5FA8'; $button.Foreground = '#FFFFFF' }
             Success { $button.Background = '#1E7F4F'; $button.BorderBrush = '#1E7F4F'; $button.Foreground = '#FFFFFF' }
             Caution { $button.Background = '#B3261E'; $button.BorderBrush = '#B3261E'; $button.Foreground = '#FFFFFF' }
-            Warning { $button.Background = '#FFF6E8'; $button.BorderBrush = '#E0A458'; $button.Foreground = '#7A4A00' }
+            Warning { $button.Background = '#FFF9E3'; $button.BorderBrush = '#E0A10B'; $button.Foreground = '#6B4E00' }
             Quiet   { $button.Background = '#FFFFFF'; $button.BorderBrush = '#CDD9E6'; $button.Foreground = '#495970' }
+            # 赤い枠だけの危険操作（押すと必ず確認画面が出る）．塗りつぶしの主ボタンと見分けられるようにする．
+            Danger  { $button.Background = '#FFFFFF'; $button.BorderBrush = '#B3261E'; $button.Foreground = '#B3261E'; $button.BorderThickness = [System.Windows.Thickness]::new(2) }
         }
         if ($Tone -in @('Primary','Success','Caution')) {
             $button.FontWeight = 'SemiBold'
@@ -275,6 +296,25 @@ function Show-CaptureInterface {
             }
         })
         return $button
+    }
+
+    function Update-ScreenButtonLayout {
+        # 主ボタンと補助ボタンが 1 行に収まらない幅なら，主ボタンを下の行に移す．
+        $sub = $script:view.SubButtons; $main = $script:view.MainButtons
+        $width = $script:view.Window.ActualWidth
+        if ($width -le 0) { $width = $script:view.Window.Width }
+        $need = 0
+        foreach ($panel in @($sub, $main)) {
+            foreach ($b in $panel.Children) { $b.Measure([System.Windows.Size]::new([double]::PositiveInfinity, [double]::PositiveInfinity)); $need += $b.DesiredSize.Width + 10 }
+        }
+        $stacked = ($width -lt 700) -or ($need -gt ($width - 60))
+        if ($stacked) {
+            [System.Windows.Controls.Grid]::SetColumnSpan($sub, 2)
+            [System.Windows.Controls.Grid]::SetRow($main, 1); [System.Windows.Controls.Grid]::SetColumn($main, 0); [System.Windows.Controls.Grid]::SetColumnSpan($main, 2)
+        } else {
+            [System.Windows.Controls.Grid]::SetColumnSpan($sub, 1)
+            [System.Windows.Controls.Grid]::SetRow($main, 0); [System.Windows.Controls.Grid]::SetColumn($main, 1); [System.Windows.Controls.Grid]::SetColumnSpan($main, 1)
+        }
     }
 
     function Set-ScreenBusy {
@@ -348,11 +388,21 @@ function Show-CaptureInterface {
                 $tone = 'Warning'
             }
             $button = New-ScreenButton -Label $choice.Value -Value $choice.Key -Tone $tone
-            if ($choice.Key -eq $Request.Primary -and $tone -in @('Primary','Success')) {
+            if ($Request.Focus) {
+                # 取り消せない操作の確認では「戻る」側に初期フォーカスと Enter を割り当てる．
+                if ($choice.Key -eq $Request.Focus) {
+                    $button.IsDefault = $true
+                    $focusButton = $button
+                }
+            } elseif ($choice.Key -eq $Request.Primary -and $tone -in @('Primary','Success')) {
                 $button.IsDefault = $true
                 $focusButton = $button
             }
-            if ($tone -in @('Quiet','Warning')) {
+            if ($tone -eq 'Danger') {
+                # 赤い枠の危険操作は，ほかの補助ボタンから離して左端に置く．
+                $button.Margin = [System.Windows.Thickness]::new(0, 0, 28, 7)
+                $script:view.SubButtons.Children.Insert(0, $button)
+            } elseif ($tone -in @('Quiet','Warning')) {
                 [void]$script:view.SubButtons.Children.Add($button)
             } else {
                 [void]$script:view.MainButtons.Children.Add($button)
@@ -366,11 +416,12 @@ function Show-CaptureInterface {
             [System.Windows.Automation.AutomationProperties]::SetName($script:view.SecretInput, $Request.Text)
             $script:view.SecretInput.Visibility = 'Visible'
             [void]$script:view.SecretInput.Focus()
-        } elseif ($focusButton -and -not $Request.Cards.Count -and $Request.Kind -ne 'Monitor') {
+        } elseif ($focusButton -and ($Request.Focus -or (-not $Request.Cards.Count -and $Request.Kind -ne 'Monitor'))) {
             [void]$focusButton.Focus()
         }
 
         if ($Request.Cards.Count) { $script:view.Scroll.ScrollToTop() }
+        Update-ScreenButtonLayout
     }
 
     try {
@@ -378,7 +429,7 @@ function Show-CaptureInterface {
         $window = [System.Windows.Markup.XamlReader]::Parse(@'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
-        Width="760" Height="620" MinWidth="400" MinHeight="365"
+        Width="760" Height="620" MinWidth="520" MinHeight="380"
         WindowStartupLocation="CenterScreen" Background="#F1F5F9"
         WindowStyle="None" ResizeMode="CanResizeWithGrip" BorderBrush="#22324A" BorderThickness="1"
         FontFamily="Meiryo UI" FontSize="15" Foreground="#182D48" UseLayoutRounding="True">
@@ -387,6 +438,7 @@ function Show-CaptureInterface {
       <Setter Property="Background" Value="#EFF5FB" />
       <Setter Property="Foreground" Value="#214669" />
       <Setter Property="BorderBrush" Value="#ADC1D6" />
+      <Setter Property="BorderThickness" Value="1" />
       <Setter Property="Padding" Value="15,10" />
       <Setter Property="Margin" Value="0,0,8,7" />
       <Setter Property="MinHeight" Value="37" />
@@ -394,7 +446,7 @@ function Show-CaptureInterface {
         <Setter.Value>
           <ControlTemplate TargetType="Button">
             <Border Name="Frame" Background="{TemplateBinding Background}"
-                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="1" CornerRadius="6">
+                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}" CornerRadius="6">
               <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center" VerticalAlignment="Center"
                                 RecognizesAccessKey="True" />
             </Border>
@@ -415,7 +467,7 @@ function Show-CaptureInterface {
       </Setter>
     </Style>
   </Window.Resources>
-  <DockPanel>
+  <DockPanel Name="RootPanel">
   <!-- 右上の × は出さない（画面下のボタンで操作を終える）．独自のタイトル行でウィンドウの移動と最小化だけを残す． -->
   <Border Name="TitleBar" DockPanel.Dock="Top" Background="#22324A" Padding="12,0,0,0" Height="34">
     <DockPanel>
@@ -447,26 +499,28 @@ function Show-CaptureInterface {
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
-    <Border Name="HeaderBand" Background="#FFFFFF" BorderBrush="#2F6FB5" BorderThickness="0,6,0,1" Padding="24,11,24,12">
+    <!-- 固定する部分：フェーズとステップ，画面タイトル．説明文と「困ったら」は下のスクロール部分の先頭に置く
+         （小さい画面・表示倍率が大きいときに，固定部分だけで高さを使い切らないため）． -->
+    <Border Name="HeaderBand" Background="#FFFFFF" BorderBrush="#2F6FB5" BorderThickness="0,6,0,1" Padding="20,8,20,9">
       <StackPanel>
-        <WrapPanel Name="StepBar" Margin="0,0,0,6" Visibility="Collapsed" />
+        <WrapPanel Name="StepBar" Margin="0,0,0,4" Visibility="Collapsed" />
         <DockPanel>
-          <Border Name="Badge" DockPanel.Dock="Right" CornerRadius="5" Padding="10,4" Margin="12,4,0,0"
+          <Border Name="Badge" DockPanel.Dock="Right" CornerRadius="5" Padding="10,4" Margin="12,3,0,0"
                   VerticalAlignment="Top" Visibility="Collapsed">
             <TextBlock Name="BadgeText" FontSize="13.5" FontWeight="Bold" Foreground="#FFFFFF" />
           </Border>
-          <TextBlock Name="Heading" FontSize="25" FontWeight="Bold" TextWrapping="Wrap" />
+          <TextBlock Name="Heading" FontSize="23" FontWeight="Bold" TextWrapping="Wrap" />
         </DockPanel>
-        <TextBlock Name="Description" Foreground="#2E4560" FontSize="15.5" TextWrapping="Wrap" Margin="0,6,0,0" />
-        <Border Name="GuideBox" Background="#EAF2FC" BorderBrush="#9CC0E8" BorderThickness="1" CornerRadius="6"
-                Padding="10,4,10,5" Margin="0,9,0,0" HorizontalAlignment="Left" Visibility="Collapsed">
-          <TextBlock Name="GuideText" Foreground="#174C86" FontSize="13.5" TextWrapping="Wrap" />
-        </Border>
       </StackPanel>
     </Border>
-    <ScrollViewer Name="ContentScroll" Grid.Row="1" Padding="24,15,22,9"
+    <ScrollViewer Name="ContentScroll" Grid.Row="1" Padding="20,10,18,9"
                   VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
       <StackPanel>
+        <TextBlock Name="Description" Foreground="#22374F" FontSize="15.5" TextWrapping="Wrap" Margin="0,0,0,8" />
+        <Border Name="GuideBox" Background="#EAF2FC" BorderBrush="#9CC0E8" BorderThickness="1" CornerRadius="6"
+                Padding="10,4,10,5" Margin="0,0,0,10" HorizontalAlignment="Left" Visibility="Collapsed">
+          <TextBlock Name="GuideText" Foreground="#174C86" FontSize="13.5" TextWrapping="Wrap" />
+        </Border>
         <StackPanel Name="Messages" />
         <StackPanel Name="SourcePreviews" />
         <StackPanel Name="Cards" />
@@ -483,11 +537,16 @@ function Show-CaptureInterface {
                  MaxLength="128" Margin="0,6,8,10" />
         <PasswordBox Name="SecretInput" Visibility="Collapsed" FontSize="17" MinHeight="34" Padding="6"
                      MaxLength="128" Margin="0,6,8,10" />
-        <Grid Margin="0,5,0,0">
+        <!-- 広いとき：左に補助，右に主ボタン．狭いとき：主ボタンを下の行に移し，どちらも折り返す（見切れない）． -->
+        <Grid Name="ButtonGrid" Margin="0,5,0,0">
           <Grid.ColumnDefinitions>
             <ColumnDefinition Width="*" />
             <ColumnDefinition Width="Auto" />
           </Grid.ColumnDefinitions>
+          <Grid.RowDefinitions>
+            <RowDefinition Height="Auto" />
+            <RowDefinition Height="Auto" />
+          </Grid.RowDefinitions>
           <WrapPanel Name="SubButtons" Grid.Column="0" HorizontalAlignment="Left" VerticalAlignment="Bottom" />
           <WrapPanel Name="MainButtons" Grid.Column="1" HorizontalAlignment="Right" VerticalAlignment="Bottom" />
         </Grid>
@@ -506,6 +565,19 @@ function Show-CaptureInterface {
             try { $script:view.Window.DragMove() } catch {}
         })
         $window.FindName('MinimizeButton').Add_Click({ $script:view.Window.WindowState = 'Minimized' })
+        $window.Add_SizeChanged({ try { Update-ScreenButtonLayout } catch {} })
+        # 枠なしのウィンドウを最大化（Win+↑ や上端へのドラッグ）すると，画面の外へ枠の幅だけはみ出して上端が見切れる．
+        # 最大化中はその幅だけ内側に寄せる．
+        $window.Add_StateChanged({
+            param($sender, $eventArgs)
+            $root = $sender.FindName('RootPanel')
+            if ($sender.WindowState -eq 'Maximized') {
+                $border = [System.Windows.SystemParameters]::WindowResizeBorderThickness
+                $root.Margin = [System.Windows.Thickness]::new($border.Left + 1, $border.Top + 1, $border.Right + 1, $border.Bottom + 1)
+            } else {
+                $root.Margin = [System.Windows.Thickness]::new(0)
+            }
+        })
         $area = [System.Windows.SystemParameters]::WorkArea
         $window.Width = [Math]::Min($window.Width, [Math]::Max($window.MinWidth, $area.Width - 30))
         $window.Height = [Math]::Min($window.Height, [Math]::Max($window.MinHeight, $area.Height - 30))
@@ -580,11 +652,24 @@ function Show-CaptureInterface {
                             $script:view.Heading.Text = $command.Title
                             $script:view.Heading.Foreground = $colors.Heading
                             $script:view.Description.Text = $command.Description
-                            Update-ScreenSteps -Steps $command.Steps -Index $command.StepIndex -Tone $command.Tone
+                            $script:view.Description.FontWeight = $(if ($command.Strong) { 'Bold' } else { 'Normal' })
+                            $script:view.Description.FontSize = $(if ($command.Strong) { 18 } else { 15.5 })
+                            Update-ScreenSteps -Steps $command.Steps -Index $command.StepIndex -PhaseLabel $command.PhaseLabel -PhaseColor $command.PhaseColor
                             switch ($command.Action) {
-                                'TA'   { $script:view.Badge.Background = '#B3261E'; $script:view.BadgeText.Text = '手を挙げて TA を呼ぶ'; $script:view.Badge.Visibility = 'Visible' }
-                                'Self' { $script:view.Badge.Background = '#C46F17'; $script:view.BadgeText.Text = '自分で対処できます'; $script:view.Badge.Visibility = 'Visible' }
+                                'TA'   { $script:view.Badge.Background = '#B3261E'; $script:view.BadgeText.Text = '✋ 手を挙げて TA を呼ぶ'; $script:view.Badge.Visibility = 'Visible' }
+                                'Self' { $script:view.Badge.Background = '#8A5D00'; $script:view.BadgeText.Text = '⚠ 自分で対処できます'; $script:view.Badge.Visibility = 'Visible' }
                                 default { $script:view.Badge.Visibility = 'Collapsed' }
+                            }
+                            if ($command.Status) {
+                                # 「未提出で終了」など，その画面の状態を言葉で示す（色だけに頼らない）．
+                                # 対処の表示（TA を呼ぶ・自分で対処）があれば消さずに並べる．
+                                if ($script:view.Badge.Visibility -eq 'Visible') {
+                                    $script:view.BadgeText.Text = "$($command.Status) ／ $($script:view.BadgeText.Text)"
+                                } else {
+                                    $script:view.Badge.Background = '#3B4A5E'
+                                    $script:view.BadgeText.Text = $command.Status
+                                }
+                                $script:view.Badge.Visibility = 'Visible'
                             }
                             $script:view.GuideText.Text = [string]$command.GuideText
                             $script:view.GuideBox.Visibility = $(if ($command.GuideText) { 'Visible' } else { 'Collapsed' })
@@ -691,45 +776,52 @@ function Close-CaptureInterface {
 }
 
 # ---------------------------------------------------------
-# マニュアル（README.md の見出し番号）と画面の対応．
-# マニュアルの章立てを変えたときは，ここだけを直せばすべての画面の案内が変わる．
+# 段階（① 開始前 青／② 解答 緑／③ 提出・退室 オレンジ／④ 試験後 紫）．左上の表示と，ステップの「現在」に使う．
 # ---------------------------------------------------------
-$script:CaptureManualSections = @{
-    '0'   = '画面の見かた（色とボタン）'
-    '1-1' = '起動する'
-    '1-2' = 'Wi-Fi・Bluetooth・アプリを確認する'
-    '1-3' = '学籍番号を入力する'
-    '1-4' = '撮影の開始を確認する'
-    '1-5' = '解答用フォルダを確認する'
-    '2-1' = '上部バーの見かた'
-    '2-2' = '案内や警告が出たとき'
-    '3-1' = '解答ファイルを保存する'
-    '3-2' = '提出の準備'
-    '3-3' = '提出前の確認'
-    '3-4' = 'USB で提出する'
-    '3-5' = '退出または再提出'
-    '4'   = '困ったとき'
-    '4-1' = '提出をやめた・画面を閉じた'
-    '4-2' = 'USB へのコピーをやり直したい'
-    '4-3' = '提出後に解答を直したい（再提出）'
-    '4-4' = '再提出をやめて退出したい'
-    '4-5' = 'PC が落ちた・画面が止まった'
-    '4-6' = 'TA を呼ぶ表示が出た'
+$script:CapturePhases = @{
+    '1' = @{ Label = '① 開始前';     Color = '#1F5FA8' }
+    '2' = @{ Label = '② 解答';       Color = '#2E7D32' }
+    '3' = @{ Label = '③ 提出・退室'; Color = '#A8500A' }   # 白文字とのコントラスト 4.5:1 以上
+    '4' = @{ Label = '④ 試験後';     Color = '#6A3FA0' }
 }
 
-# 起動と提出の流れ．各ステップの「困ったら見る場所」もここで決める．
+# ---------------------------------------------------------
+# マニュアルの参照先（画面の「困ったら：マニュアル「…」」）．ここだけで管理する．
+#   Title：マニュアルの項目名（マニュアルを作り直すときは，この名前の項目を作る）
+#   Ref  ：マニュアルのページや項目番号（例 'p.3' '3-1'）．マニュアルで確かめた値だけを書く．空なら出さない．
+#   一覧は docs\new_manual\画面一覧.md にもまとめてある．
+# ---------------------------------------------------------
+$script:CaptureManualTopics = [ordered]@{
+    start         = @{ Title = '試験を始める';             Ref = '' }
+    answer_folder = @{ Title = '解答用フォルダを確認する'; Ref = '' }
+    submit        = @{ Title = '解答を提出する';           Ref = '' }
+    fixes         = @{ Title = '解答の修正案を確認する';   Ref = '' }
+    usb           = @{ Title = 'USBで提出する';            Ref = '' }
+    resubmit      = @{ Title = '再提出する';               Ref = '' }
+    no_submission = @{ Title = '提出せずに終了する';       Ref = '' }
+    finish        = @{ Title = '試験を終了する';           Ref = '' }
+    error         = @{ Title = 'エラーが出た場合';         Ref = '' }
+}
+# 以前の版の -Guide の番号（README の節番号）を項目に読み替える（呼び出し側の互換のため）．
+$script:CaptureGuideAlias = @{
+    '1-1' = 'start'; '1-2' = 'start'; '1-3' = 'start'; '1-4' = 'start'; '1-5' = 'answer_folder'
+    '3-1' = 'fixes'; '3-2' = 'submit'; '3-3' = 'submit'; '3-4' = 'usb'; '3-5' = 'finish'
+    '4-1' = 'submit'; '4-2' = 'usb'; '4-3' = 'resubmit'; '4-4' = 'finish'; '4-5' = 'error'; '4-6' = 'error'
+}
+
+# 起動と提出の流れ．各ステップの段階（①〜④）とマニュアルの項目もここで決める．
 $script:CaptureFlows = @{
     Start = @(
-        @{ Label = '準備の確認'; Guide = '1-2' }
-        @{ Label = '学籍番号'; Guide = '1-3' }
-        @{ Label = '撮影開始'; Guide = '1-4' }
-        @{ Label = '解答用フォルダ'; Guide = '1-5' }
+        @{ Label = '準備の確認'; Phase = '1'; Topic = 'start' }
+        @{ Label = '学籍番号'; Phase = '1'; Topic = 'start' }
+        @{ Label = '撮影開始'; Phase = '1'; Topic = 'start' }
+        @{ Label = '解答用フォルダ'; Phase = '2'; Topic = 'answer_folder' }
     )
     Submit = @(
-        @{ Label = '提出の準備'; Guide = '3-2' }
-        @{ Label = '提出前の確認'; Guide = '3-3' }
-        @{ Label = 'USB で提出'; Guide = '3-4' }
-        @{ Label = '退出・再提出'; Guide = '3-5' }
+        @{ Label = '提出の準備'; Phase = '3'; Topic = 'submit' }
+        @{ Label = '提出前の確認'; Phase = '3'; Topic = 'submit' }
+        @{ Label = 'USB で提出'; Phase = '3'; Topic = 'usb' }
+        @{ Label = '退出・再提出'; Phase = '3'; Topic = 'finish' }
     )
 }
 $script:flowName = ''
@@ -757,9 +849,10 @@ function Write-CaptureOperationLog {
 }
 
 function Get-CaptureGuideText {
-    param([string]$Guide, [string]$Action)
-    if (-not $Guide -or $Guide -eq 'none' -or -not $script:CaptureManualSections.ContainsKey($Guide)) { return '' }
-    $where = "マニュアル $Guide「$($script:CaptureManualSections[$Guide])」"
+    param([string]$Topic, [string]$Action)
+    $info = $script:CaptureManualTopics[$Topic]
+    if (-not $info) { return '' }
+    $where = "マニュアル「$($info.Title)」" + $(if ($info.Ref) { "（$($info.Ref)）" } else { '' })
     if ($Action -eq 'TA') { return "TA を待つ間に読む場所：$where" }
     return "困ったら：$where"
 }
@@ -768,10 +861,14 @@ function Set-CaptureStage {
     param(
         [string]$Title,
         [string]$Description = '',
-        [ValidateSet('Normal','Error','Warning','Success')][string]$Tone = 'Normal',
+        [ValidateSet('Normal','Error','Warning','Success')][string]$Tone = 'Normal',   # 処理の状態の色
         [int]$Step = 0,              # 0 は前のステップのまま
-        [string]$Guide = '',         # 省略時はステップに対応するマニュアルの節．'none' で非表示
-        [ValidateSet('','TA','Self')][string]$Action = ''
+        [string]$Guide = '',         # 'none' で「困ったら」を出さない．以前の番号（'4-3' など）は項目に読み替える
+        [string]$Topic = '',         # マニュアルの項目（$script:CaptureManualTopics のキー）．省略時はステップや状態から決める
+        [ValidateSet('','TA','Self')][string]$Action = '',
+        [ValidateSet('','1','2','3','4')][string]$Phase = '',   # 省略時はステップから決める（段階の色）
+        [string]$Status = '',        # 右上に言葉で出す状態（例「未提出で終了」）
+        [switch]$Strong              # 説明文を太字で大きくする（最後の案内など）
     )
     Assert-CaptureInterface
     $script:textPending = ''
@@ -783,15 +880,20 @@ function Set-CaptureStage {
         $steps = @($flow | ForEach-Object { $_.Label })
         $index = $script:flowStep
     }
+    if (-not $Phase -and $flow -and $index -ge 1 -and $index -le $flow.Count) { $Phase = $flow[$index - 1].Phase }
+    if ($Phase -eq '4') { $steps = $null; $index = 0 }      # 試験後はステップを出さない
     if (-not $Action -and $Tone -eq 'Error') { $Action = 'TA' }
-    if (-not $Guide) {
-        if ($Tone -eq 'Error') { $Guide = '4-6' }
-        elseif ($flow -and $index -ge 1 -and $index -le $flow.Count) { $Guide = $flow[$index - 1].Guide }
-    }
+    $phaseInfo = $script:CapturePhases[$Phase]
+    if (-not $Topic -and $Guide -and $Guide -ne 'none') { $Topic = [string]$script:CaptureGuideAlias[$Guide] }
+    if (-not $Topic -and ($Tone -eq 'Error' -or $Action -eq 'TA')) { $Topic = 'error' }
+    if (-not $Topic -and $flow -and $index -ge 1 -and $index -le $flow.Count -and $Phase -ne '4') { $Topic = $flow[$index - 1].Topic }
+    $guideText = $(if ($Guide -eq 'none') { '' } else { Get-CaptureGuideText -Topic $Topic -Action $Action })
     $script:stageTitle = $Title
     $script:interface.Commands.Enqueue(@{
         Type = 'Stage'; Title = $Title; Description = $Description; Tone = $Tone
-        Steps = $steps; StepIndex = $index; Action = $Action; GuideText = (Get-CaptureGuideText -Guide $Guide -Action $Action)
+        Steps = $steps; StepIndex = $index; Action = $Action; GuideText = $guideText
+        PhaseLabel = $(if ($phaseInfo) { $phaseInfo.Label } else { '' }); PhaseColor = $(if ($phaseInfo) { $phaseInfo.Color } else { '' })
+        Status = $Status; Strong = $Strong.IsPresent
     })
 }
 
@@ -846,7 +948,8 @@ function Start-CapturePrompt {
         [object[]]$Cards = @(),
         [switch]$Caution,
         [switch]$AllowTaShortcut,
-        [System.Collections.IDictionary]$Tones = $null   # キーごとの色: Primary / Success / Caution / Warning / Quiet / Normal
+        [System.Collections.IDictionary]$Tones = $null,  # キーごとの色: Primary / Success / Caution / Danger / Warning / Quiet / Normal
+        [string]$Focus = ''                               # 初期フォーカスと Enter を割り当てるキー（取り消せない確認では 'back'）
     )
     Assert-CaptureInterface
     $id = [guid]::NewGuid().ToString('N')
@@ -862,7 +965,7 @@ function Start-CapturePrompt {
     $script:interface.Commands.Enqueue(@{
         Type = 'Prompt'; Id = $id; Text = $Text; Kind = $Kind
         Choices = $Choices; Primary = $Primary; Cards = $Cards; Caution = $Caution.IsPresent; AllowTaShortcut = $AllowTaShortcut.IsPresent
-        Tones = $Tones
+        Tones = $Tones; Focus = $Focus
     })
     return $id
 }

@@ -148,10 +148,123 @@ function Get-CaptureExitMarker {
 }
 
 function Set-CaptureExitMarker {
-    param([string]$FolderName, [bool]$DeleteImages)
+    # 撮影本体（capture.ps1）はこのファイルの有無と delete_images だけを読む．reason などの項目は追加しても互換．
+    param([string]$FolderName, [bool]$DeleteImages, [string]$Reason = '')
     $path = Get-CaptureExitMarker $FolderName
     [void](New-Item -Path (Split-Path -Parent $path) -ItemType Directory -Force -ErrorAction Stop)
-    Write-CaptureJson -Path $path -Value @{ delete_images = $DeleteImages }
+    $value = [ordered]@{ delete_images = $DeleteImages }
+    if ($Reason) {
+        $value.reason = $Reason
+        $value.confirmed_at = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
+    }
+    Write-CaptureJson -Path $path -Value $value
+}
+
+function Get-CaptureResumeMarker {
+    # TA の許可で再開している途中の目印．撮影の再開を確かめるまで残す（撮影本体は exit.confirmed だけを見る）．
+    param([string]$FolderName)
+    Join-Path (Get-WorkflowDirectory $FolderName) 'exit.resuming'
+}
+
+function Test-CaptureExitLocked {
+    # 退出が確定している，または TA の許可による再開が終わっていない．どちらも TA の許可なしには進めない．
+    param([string]$FolderName)
+    return ([IO.File]::Exists((Get-CaptureExitMarker $FolderName)) -or [IO.File]::Exists((Get-CaptureResumeMarker $FolderName)))
+}
+
+function Enter-CaptureResume {
+    # TA の許可を記録してから，退出の目印を「再開中」に切り替える（この順番を守る）．
+    # 途中で止まっても，exit.confirmed か exit.resuming のどちらかが残るので，次の起動でも TA の許可が要る．
+    param([string]$FolderName, [string]$ApprovalId)
+    $confirmed = Get-CaptureExitMarker $FolderName
+    $resuming = Get-CaptureResumeMarker $FolderName
+    $now = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
+    $previous = $null
+    foreach ($path in @($confirmed, $resuming)) {
+        if ([IO.File]::Exists($path)) {
+            try { $previous = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop } catch { }
+            if ($previous) { break }
+        }
+    }
+    $value = [ordered]@{
+        approval_id = $ApprovalId; approved_at = $now
+        reason = $(if ($previous -and $previous.reason) { [string]$previous.reason } else { 'exit' })
+        delete_images = $(if ($previous) { [bool]$previous.delete_images } else { $false })
+    }
+    $temp = $resuming + '.' + [guid]::NewGuid().ToString('N') + '.tmp'
+    [IO.File]::WriteAllText($temp, (ConvertTo-Json -InputObject $value -Compress), [Text.UTF8Encoding]::new($false))
+    if ([IO.File]::Exists($resuming)) { [IO.File]::Replace($temp, $resuming, [NullString]::Value) } else { [IO.File]::Move($temp, $resuming) }
+    if ([IO.File]::Exists($confirmed)) { [IO.File]::Delete($confirmed) }      # 撮影本体はこれを見て止まるので，起動の前に外す
+    return $value
+}
+
+function Complete-CaptureResume {
+    # 撮影が動いたことを確かめたあとで呼ぶ．同じ許可の目印だけを外す．
+    param([string]$FolderName, [string]$ApprovalId)
+    $resuming = Get-CaptureResumeMarker $FolderName
+    if (-not [IO.File]::Exists($resuming)) { return }
+    $current = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($resuming)) -ErrorAction Stop
+    if ([string]$current.approval_id -ne $ApprovalId) { throw '再開の記録が別の許可のものです．' }
+    [IO.File]::Delete($resuming)
+}
+
+function Get-CaptureExitReason {
+    # いまの退出がどの種類かは，退出の目印の reason で決める（履歴の有無では決めない）．
+    # 目印がない → ''，reason のない目印（通常の退出・旧版）→ 'exit'，読めない → 'unknown'．
+    # 再開の途中（exit.resuming）なら，その中に写した reason を返す．
+    param([string]$FolderName)
+    $path = Get-CaptureExitMarker $FolderName
+    if (-not [IO.File]::Exists($path)) { $path = Get-CaptureResumeMarker $FolderName }
+    if (-not [IO.File]::Exists($path)) { return '' }
+    try {
+        $marker = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop
+        if ($marker.reason) { return [string]$marker.reason }
+        return 'exit'
+    } catch {
+        return 'unknown'
+    }
+}
+
+# ---------------------------------------------------------
+# 未提出で試験を終了した記録（no_submission_exit.json）．
+#   提出状態（workflow.json）は変えず，別のファイルに残す（提出回数・提出記録に影響させない）．
+#   events には「終了を始めた／撮影を止めた／止められなかった／TA の許可で再開した」を時刻つきで追記する．
+# ---------------------------------------------------------
+function Get-CaptureNoSubmissionPath {
+    param([string]$FolderName)
+    Join-Path (Get-WorkflowDirectory $FolderName) 'no_submission_exit.json'
+}
+
+function Get-CaptureNoSubmissionRecord {
+    param([string]$FolderName)
+    $path = Get-CaptureNoSubmissionPath $FolderName
+    if (-not [IO.File]::Exists($path)) { return }
+    $record = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($path)) -ErrorAction Stop
+    if ($record.version -ne 1 -or $record.folder -cne $FolderName) { throw '未提出終了の記録を読み取れません．TA に確認してください．' }
+    return $record
+}
+
+function Add-CaptureNoSubmissionEvent {
+    # 記録がなければ作る．同じファイルに追記していくので，終了と再開をくり返しても履歴が残る．
+    param([string]$FolderName, [string]$Event, [hashtable]$Data = @{})
+    $now = (Get-Date).ToString('yyyy-MM-ddTHH:mm:sszzz', [Globalization.CultureInfo]::InvariantCulture)
+    $record = Get-CaptureNoSubmissionRecord $FolderName
+    $events = @()
+    if ($record) { $events = @($record.events) }
+    $entry = [ordered]@{ event = $Event; at = $now }
+    foreach ($key in $Data.Keys) { $entry[$key] = $Data[$key] }
+    $events += [pscustomobject]$entry
+    $value = [ordered]@{
+        version = 1
+        folder = $FolderName
+        student_id = $FolderName.Substring(0, 8)
+        state = $Event
+        updated_at = $now
+        events = @($events)
+    }
+    $dir = Get-WorkflowDirectory $FolderName
+    [void](New-Item -Path $dir -ItemType Directory -Force -ErrorAction Stop)
+    Write-CaptureJson -Path (Get-CaptureNoSubmissionPath $FolderName) -Value $value
 }
 
 function Read-CaptureExam {
@@ -230,6 +343,103 @@ function Get-LiveCaptureStatus {
     if (-not $process -or $process.ProcessName -ne 'powershell' -or $process.HasExited) { return }
     if ($info.START_TICKS -and [string]$process.StartTime.ToUniversalTime().Ticks -ne $info.START_TICKS) { return }
     return $info
+}
+
+# ---------------------------------------------------------
+# 撮影プロセスの特定と，安全な停止（退出・再提出せずに退出・未提出終了で共通）．
+#   状態ファイル（capture_status.txt）があるかどうかと，撮影プロセスが実際に動いているかどうかを分けて扱う．
+#   止める対象は「PID・起動時刻・プロセス名・実行内容（この撮影の script のパス）・このセッションの記録」が
+#   すべてそろったプロセスだけ．そろわなければ止めずに Unknown を返し，呼び出し側は TA を呼ぶ．
+# ---------------------------------------------------------
+function Get-CaptureProcessIdentity {
+    param([string]$SessionDir, [string[]]$ScriptPaths)
+    $result = { param($state, $why, $id = 0, $ticks = '', $cmd = '') [pscustomobject]@{ State = $state; Reason = $why; ProcessId = $id; StartTicks = $ticks; CommandLine = $cmd } }
+    $paths = @($ScriptPaths | Where-Object { $_ })
+    $matchesScript = {
+        param([string]$commandLine)
+        foreach ($p in $paths) { if ($commandLine -and $commandLine.IndexOf($p, [StringComparison]::OrdinalIgnoreCase) -ge 0) { return $true } }
+        return $false
+    }
+    # この撮影の script を実行している powershell をすべて探す（状態ファイルが消えていても見つけるため）．
+    $running = $null
+    try {
+        $running = @(Get-CimInstance -ClassName Win32_Process -Filter "Name = 'powershell.exe'" -ErrorAction Stop |
+            Where-Object { & $matchesScript $_.CommandLine })
+    } catch {
+        $running = $null      # 確かめられない
+    }
+    $live = Get-LiveCaptureStatus $SessionDir
+    if (-not $live) {
+        if ($null -eq $running) {
+            # 一覧を取れない PC：このセッションが記録した PID が生きていれば「分からない」．
+            $pidFile = Join-Path $SessionDir 'capture_pid.txt'
+            $recorded = 0
+            if ([IO.File]::Exists($pidFile) -and [int]::TryParse(([string](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)).Trim(), [ref]$recorded) -and $recorded -gt 0) {
+                $p = Get-Process -Id $recorded -ErrorAction SilentlyContinue
+                if ($p -and $p.ProcessName -eq 'powershell') { return (& $result 'Unknown' "撮影の状態ファイルがないが，記録した PID $recorded の powershell が動いている（実行内容を確かめられない）") }
+                return (& $result 'NotRunning' '撮影の状態ファイルがなく，記録した PID も動いていない')
+            }
+            # プロセス一覧も PID の記録もない：止まっているとは言えない．
+            return (& $result 'Unknown' '撮影の状態ファイル・プロセス一覧・PID の記録のどれでも撮影の状態を確かめられない')
+        }
+        if ($running.Count -gt 0) {
+            return (& $result 'Unknown' "撮影の状態ファイルを確認できないが，撮影のプロセスが動いている（PID $(@($running | ForEach-Object ProcessId) -join ', ')）")
+        }
+        return (& $result 'NotRunning' '撮影のプロセスは動いていない')
+    }
+    $captureId = [int]$live.PID
+    $ticks = [string]$live.START_TICKS
+    if (-not $ticks) { return (& $result 'Unknown' "撮影 PID $captureId の起動時刻の記録がない（旧版の撮影）") }
+    if ($null -eq $running) { return (& $result 'Unknown' "撮影 PID $captureId の実行内容を確かめられない（プロセス一覧を取得できない）") }
+    $self = @($running | Where-Object { $_.ProcessId -eq $captureId })
+    if ($self.Count -ne 1) { return (& $result 'Unknown' "撮影 PID $captureId は，この撮影の script を実行しているプロセスではない") }
+    $others = @($running | Where-Object { $_.ProcessId -ne $captureId })
+    if ($others.Count -gt 0) { return (& $result 'Unknown' "撮影のプロセスが複数ある（PID $(@($running | ForEach-Object ProcessId) -join ', ')）") }
+    $pidFile = Join-Path $SessionDir 'capture_pid.txt'
+    if ([IO.File]::Exists($pidFile)) {
+        $recorded = 0
+        if ([int]::TryParse(([string](Get-Content -LiteralPath $pidFile -Raw -ErrorAction SilentlyContinue)).Trim(), [ref]$recorded) -and $recorded -ne $captureId) {
+            return (& $result 'Unknown' "このセッションが記録した PID $recorded と撮影の状態ファイルの PID $captureId が違う")
+        }
+    }
+    return (& $result 'Running' '' $captureId $ticks ([string]$self[0].CommandLine))
+}
+
+function Test-CaptureIdentityAlive {
+    # 特定した撮影プロセス（同じ PID・同じ起動時刻）がまだ動いているか．確かめられなければ動いているものとして扱う．
+    param($Identity)
+    $process = Get-Process -Id $Identity.ProcessId -ErrorAction SilentlyContinue
+    if (-not $process) { return $false }
+    try {
+        if ($process.HasExited) { return $false }
+        return ([string]$process.StartTime.ToUniversalTime().Ticks -eq $Identity.StartTicks)
+    } catch {
+        return $true
+    }
+}
+
+function Stop-CaptureSafely {
+    # 退出の目印を書いたあとに呼ぶ．撮影本体が目印を見て自分で止まるのを待ち，止まらなければ，
+    # 同じプロセス（PID と起動時刻）であることを止める直前にもう一度確かめてから終了させる．
+    param($Identity, [int]$WaitSeconds = 10)
+    $deadline = [DateTime]::UtcNow.AddSeconds($WaitSeconds)
+    while ((Test-CaptureIdentityAlive $Identity) -and [DateTime]::UtcNow -lt $deadline) { Start-Sleep -Milliseconds 300 }
+    if (-not (Test-CaptureIdentityAlive $Identity)) { return [pscustomobject]@{ Stopped = $true; Forced = $false; Reason = '撮影本体が自分で止まった' } }
+    try {
+        $process = Get-Process -Id $Identity.ProcessId -ErrorAction Stop
+        # 先にプロセスのハンドルを開いて Process オブジェクトに持たせる．以後の起動時刻の確認と Kill() はこのハンドルを使うので，
+        # 確認のあとに撮影が終わって PID が別のプロセスに再利用されても，そのプロセスを終了させることはない（ハンドルが開いている間は PID は再利用されない）．
+        [void]$process.Handle
+        if ([string]$process.StartTime.ToUniversalTime().Ticks -ne $Identity.StartTicks) {
+            return [pscustomobject]@{ Stopped = $true; Forced = $false; Reason = '撮影本体は止まった（同じ PID は別のプロセス．止めていない）' }
+        }
+        $process.Kill()                                      # 起動時刻を確かめた同じ Process オブジェクトに対して終了を依頼
+        [void]$process.WaitForExit(5000)
+    } catch {
+        return [pscustomobject]@{ Stopped = -not (Test-CaptureIdentityAlive $Identity); Forced = $false; Reason = "終了させられない: $($_.Exception.Message)" }
+    }
+    $stopped = -not (Test-CaptureIdentityAlive $Identity)
+    return [pscustomobject]@{ Stopped = $stopped; Forced = $true; Reason = $(if ($stopped) { '止まらないので終了させた' } else { '終了させても止まらない' }) }
 }
 
 function Test-CaptureWarningPending {
@@ -375,5 +585,8 @@ function Open-CaptureAnswerFolder {
 
 Export-ModuleMember -Function Get-WorkflowDirectory, Enter-CaptureWorkflow, Get-CaptureWorkflow, Set-CaptureWorkflow,
     Start-CaptureResubmission, Remove-CaptureResubmissionZips, Test-CaptureSubmissionMenu,
-    Find-VerifiedWorkflowZip, Get-CaptureExitMarker, Set-CaptureExitMarker, Read-CaptureExam, Initialize-CaptureExam, Read-CaptureZipManifest,
+    Find-VerifiedWorkflowZip, Get-CaptureExitMarker, Set-CaptureExitMarker, Get-CaptureExitReason,
+    Get-CaptureResumeMarker, Test-CaptureExitLocked, Enter-CaptureResume, Complete-CaptureResume,
+    Get-CaptureProcessIdentity, Test-CaptureIdentityAlive, Stop-CaptureSafely,
+    Get-CaptureNoSubmissionPath, Get-CaptureNoSubmissionRecord, Add-CaptureNoSubmissionEvent, Read-CaptureExam, Initialize-CaptureExam, Read-CaptureZipManifest,
     Get-LiveCaptureStatus, Test-CaptureWarningPending, Confirm-CaptureWarningCleared, Test-CaptureTaCredential, Read-CaptureTaApproval, Open-CaptureAnswerFolder

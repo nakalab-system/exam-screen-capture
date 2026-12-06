@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 # =========================================================
 # 提出（2_submit.bat から呼ばれる）
-#   版: 2026.12.06a
+#   版: 2026.12.06e
 #   1. 提出前チェック（ここではまだキャプチャを止めない）
 #      回収システム (ExamSystem の checker/main.py・signature.py・usb_watcher.py) で
 #      「再提出」になる項目を先に調べ，直せるものはその場で直す
@@ -24,7 +24,7 @@ $StarterNamePrefix     = '^(?:XX238XXX|2X238XXX)'
 $MaxSubmissionMB      = 1000
 $MaxSubmissionFiles   = 2000
 
-$script:ScriptVersion = '2026.12.06a'
+$script:ScriptVersion = '2026.12.06e'
 
 if (-not (Get-Command Set-CaptureStage -ErrorAction SilentlyContinue)) {
     & (Join-Path $PSScriptRoot 'launch.ps1') -Mode Submit
@@ -332,6 +332,7 @@ function Stop-WithError {
         [switch]$SelfFix,
         [string]$Guide = ''
     )
+    if ($Guide -eq 'none') { $Guide = '' }      # エラーの画面では「エラーが出た場合」を案内する
     $kind = $(if ($SelfFix) { 'SELF' } else { 'TA' })
     Write-Log ("FATAL[$kind]: $Title / 項目: $(@($Items | Where-Object { $_ }) -join ' / ')" +
         " / 詳細: $(@($Detail | Where-Object { $_ }) -join ' / ') / 案内: $(@($Hint | Where-Object { $_ }) -join ' / ')")
@@ -1701,7 +1702,7 @@ function Open-SubmissionFolderForRepair {
     param([string]$AnswerDir, [string]$SessionDir)
     Set-CaptureStage -Title '自分で解答を修正する' -Description '開いた解答用フォルダで解答を直して保存し，エディタを閉じてから「再確認」を押してください．' -Step 2 -Guide '3-1'
     Write-CaptureCallout -Tone Info -Title '解答ファイルの決まり' -Lines @(
-        '名前は「学籍番号8桁_月日4桁_問題番号2桁」（例 26238999_1203_01.py）．',
+        '名前は「学籍番号8桁_月日4桁_問題番号2桁」（例 99990001_1203_01.py）．',
         '解答用フォルダの直下（中のフォルダではなく，すぐ下）に置きます．',
         '先頭の署名に提出日・学籍番号・氏名を書きます．'
     )
@@ -1721,10 +1722,17 @@ function Open-SubmissionFolderForRepair {
 function Invoke-SubmissionFixes {
     param([object[]]$Issues, [string]$StudentId, [string]$MonthDay, [string]$AnswerDir, [string]$SessionDir)
 
+    # 修正案は検査したときのパスを持っている．1つ直すと（例：名前の変更）ほかの案のパスが古くなるので，
+    # 1件適用するごとに呼び出し側で検査し直し，最新のファイルから修正案を作り直す．
     $todo = @($Issues | Where-Object { $_.Fix -and -not $script:DeclinedFixes.ContainsKey($_.Fix.Label) })
     $appliedAny = $false
     foreach ($issue in $todo) {
         $fix = $issue.Fix
+        if ($fix.Source -and -not (Test-Path -LiteralPath $fix.Source)) {
+            # 検査のあとで名前が変わった・消えた．古いパスでは直さず，検査し直す（見送り扱いにはしない）．
+            Write-Log "修正案の対象が見つからないため検査し直す: $($fix.Source) / $($fix.Label)"
+            return $true
+        }
         Set-CaptureStage -Title '解答の修正案' -Description '修正案でよければ「このように直す」を押してください．自分で直す場合は「自分で修正する」を押します．' -Step 2
         if ($issue.Level -eq 'NG') {
             Write-CaptureCallout -Tone Error -Title '直さないと提出できない項目' -Lines @($issue.Text)
@@ -1889,6 +1897,8 @@ function Invoke-SubmissionFixes {
             if ($applied) {
                 $appliedAny = $true
                 Write-Log "修正: $($fix.Label)"
+                # 適用したら，残りの修正案は古いパスを指している可能性がある → 検査し直してから次へ．
+                return $true
             } else {
                 $script:DeclinedFixes[$fix.Label] = $true
             }
@@ -2336,7 +2346,7 @@ function Confirm-SessionExit {
     $title = '退出の確認'
     if ($RetainPrevious) { $title = '前回の提出で退出する' }
     $script:ShowUsbResult = $false
-    Set-CaptureStage -Title $title -Description '教室のスクリーンに自分の提出が表示されていることを確認してから，「退出を確定する」を押してください．' -Step 4 -Guide $(if ($RetainPrevious) { '4-4' } else { '3-5' })
+    Set-CaptureStage -Title $title -Description '教室のスクリーンに自分の提出が表示されていることを確認してから，「退出を確定する」を押してください．' -Step 4 -Topic $(if ($RetainPrevious) { 'resubmit' } else { 'finish' })
     Write-CaptureCallout -Tone Warning -Title '退出を確定すると元に戻せません' -Lines @(
         '撮影が終了し，この日の試験は終わりです．',
         'あとから解答を直したり再開したりするには，TA の許可が必要になります．'
@@ -2346,37 +2356,44 @@ function Confirm-SessionExit {
         Stop-WithError -Title '日付または試験中の警告状態が変わりました．'
     }
 
+    # 止める対象の撮影プロセスを，退出を確定する前に特定する．特定できなければ退出を確定しない．
+    $identity = Get-CaptureProcessIdentity -SessionDir $SessionDir -ScriptPaths $script:CaptureScriptPaths
+    if ($identity.State -eq 'Unknown') {
+        Write-Log "退出を確定しない（撮影プロセスを特定できない）: $($identity.Reason)"
+        Stop-WithError -Title '撮影の状態を確認できません' -Detail @($identity.Reason) `
+            -Hint @('退出はまだ確定していません．TA が撮影の状態を確認します．')
+    }
+
     $verifiedArchive = [bool](Find-VerifiedWorkflowZip -FolderName $FolderName -AnswerDir $AnswerDir -Receipt $Latest)
     Set-CaptureExitMarker -FolderName $FolderName -DeleteImages:$verifiedArchive
-    if ($RetainPrevious) {
-        Write-Log "再提出を取りやめて退出を確定: $FolderName / $($Latest.zip_name)"
-    } else {
-        Write-Log "退出確定: $FolderName / $($Latest.zip_name)"
-    }
+    Write-Log ("{0}: $FolderName / $($Latest.zip_name) / 撮影 {1}" -f $(if ($RetainPrevious) { '再提出を取りやめて退出を確定' } else { '退出確定' }), $(if ($identity.State -eq 'Running') { "PID $($identity.ProcessId)" } else { '動いていない' }))
     if (-not $verifiedArchive) {
         Write-Log '退出確定: 照合済み ZIP を PC 上で確認できなかったため，元画像を残す'
     }
 
-    $live = Get-LiveCaptureStatus $SessionDir
-    if (-not $live -and $verifiedArchive) {
+    $stopped = $true
+    if ($identity.State -eq 'Running') {
+        # 撮影本体は退出の目印を見て自分で止まり，照合済み ZIP があるときは画像を片付ける．
+        $stop = Stop-CaptureSafely -Identity $identity
+        $stopped = $stop.Stopped
+        Write-Log "退出確定: 撮影の停止 = $($stop.Stopped) / $($stop.Reason)"
+    } elseif ($verifiedArchive) {
+        # 撮影が動いていないことを確かめたときだけ，ここで画像を片付ける（動いている撮影と取り合わない）．
         $sid = $FolderName.Substring(0, 8)
         $pattern = '^' + $sid + '_[0-9]{3,}_[0-9]{6}\.jpg$|^\.capture_[a-f0-9]{32}\.partial$'
         Get-ChildItem -LiteralPath $SessionDir -File -Force -ErrorAction SilentlyContinue |
             Where-Object { $_.Name -match $pattern -and -not ($_.Attributes -band [IO.FileAttributes]::ReparsePoint) } |
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
-    for ($i = 0; $live -and $i -lt 20; $i++) {
-        Start-Sleep -Milliseconds 500
-        $live = Get-LiveCaptureStatus $SessionDir
-    }
-    $script:ExitUnconfirmed = [bool]$live
-    if ($live) {
-        Write-Log '退出確定: 10 秒待っても撮影の終了を確認できない'
-        Set-CaptureStage -Title '退出処理を確認してください' -Description '上部の撮影バーが消えない場合は，手を挙げて TA を呼んでください．' -Tone Warning -Action TA -Guide '4-6'
+    $script:ExitUnconfirmed = -not $stopped
+    if (-not $stopped) {
+        Write-Log '退出確定: 撮影の停止を確認できない（成功画面を出さない）'
+        Set-CaptureStage -Title '撮影を止められませんでした' -Description '退出は確定しましたが，撮影の停止を確認できません．画面を閉じずに，手を挙げて TA を呼んでください．' -Tone Error -Action TA
+        Write-CaptureDetail "撮影のプロセス: PID $($identity.ProcessId)"
     } else {
         $script:CaptureStopped = $true
-        Set-CaptureStage -Title '今日の試験は終了です' -Description '静かに退出してください．お疲れさまでした．' -Tone Success -Guide 'none'
-        Write-CaptureCallout -Tone Success -Lines @('撮影は終了しました．', 'Wi-Fi は教室を出てからオンにしてください．')
+        Set-CaptureStage -Title '今日の試験は終了です' -Description '静かに退出してください．お疲れさまでした．' -Tone Success -Phase '4' -Status '提出済みで退出'
+        Write-CaptureCallout -Tone Success -Lines @('撮影は終了しました．', 'Wi-Fi・Bluetooth は教室を出てから ON にしてください．')
     }
     if (-not $verifiedArchive) {
         Write-CaptureCallout -Tone Info -Lines @('照合済みの ZIP を PC 上で確認できなかったため，撮影画像は PC に残しています．')
@@ -2822,6 +2839,354 @@ function Invoke-UsbStep {
 }
 
 # =========================================================
+# 未提出で試験を終了する（解答ファイルが1つもない初回の提出だけ）
+#   提出状態（workflow.json）・提出回数（*.zip.ok）・解答用フォルダには何も作らない．
+#   通常の退出と同じ退出の目印（exit.confirmed，画像は消さない）で撮影を止め，
+#   未提出で終えた記録は no_submission_exit.json と提出ログに残す．
+# =========================================================
+$script:AnswerLikeExtensions = @('.py', '.cpp', '.c', '.cc', '.cxx', '.c++', '.cp', '.h', '.hpp', '.ipynb')
+
+function Find-AnswerLikeFiles {
+    # 解答らしいファイルを，名前の正誤やフォルダの深さに関係なく探す（拡張子の大文字・小文字は区別しない）．
+    # 「見つからなかった」（Ok=$true・Files が空）と「探せなかった」（Ok=$false）を区別して返す．
+    # リンクのフォルダ・深すぎる階層・多すぎる件数は，中を確かめきれないので「探せなかった」とする．
+    param([string]$Root, [int]$MaxDepth = 12, [int]$MaxEntries = 50000)
+    $found = New-Object System.Collections.Generic.List[string]
+    $answer = { param($ok, $why) [pscustomobject]@{ Ok = $ok; Files = @($found); Error = $why } }
+    try {
+        $rootInfo = [IO.DirectoryInfo]::new($Root)
+        if (-not $rootInfo.Exists) { return (& $answer $false '解答用フォルダが見つかりません') }
+        if ($rootInfo.Attributes -band [IO.FileAttributes]::ReparsePoint) { return (& $answer $false '解答用フォルダがリンクです') }
+        $queue = New-Object System.Collections.Generic.Queue[object]
+        $queue.Enqueue([pscustomobject]@{ Dir = $rootInfo; Depth = 0 })
+        $count = 0
+        while ($queue.Count -gt 0) {
+            $item = $queue.Dequeue()
+            foreach ($entry in $item.Dir.EnumerateFileSystemInfos()) {   # 読めないフォルダは例外 → 探せなかった
+                $count++
+                if ($count -gt $MaxEntries) { return (& $answer $false 'ファイルが多すぎて確認しきれません') }
+                if ($entry -is [IO.DirectoryInfo]) {
+                    if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { return (& $answer $false "リンクのフォルダがあります: $($entry.FullName)") }
+                    if ($item.Depth + 1 -gt $MaxDepth) { return (& $answer $false 'フォルダの階層が深すぎて確認しきれません') }
+                    $queue.Enqueue([pscustomobject]@{ Dir = $entry; Depth = $item.Depth + 1 })
+                    continue
+                }
+                if (Test-IsOsJunk $entry.Name $false) { continue }
+                $lower = $entry.Name.ToLowerInvariant()
+                if ($script:AnswerLikeExtensions -contains [IO.Path]::GetExtension($lower) -or
+                    $lower -match '\.(py|cpp|c|cc|cxx)\.(txt|text)$') {
+                    $found.Add($entry.FullName)
+                }
+            }
+        }
+        return (& $answer $true '')
+    } catch {
+        return (& $answer $false $_.Exception.Message)
+    }
+}
+
+function Get-NoSubmissionEligibility {
+    # 「提出せずに試験を終了する」を出してよいかを，表示の直前と確定の直前に毎回調べ直す．
+    #   Kind = Eligible   … 出してよい
+    #          NotEligible … 当てはまらない（解答がある・提出済みなど．通常の提出前の確認を続ける）
+    #          Error       … 確かめられない（フォルダがない・読めない・ZIP を列挙できない・状態ファイルが壊れている）→ TA
+    #   Code は Error のときの原因の区分（TA 向けの詳細とログに出す）．
+    param([string]$FolderName, [string]$AnswerDir, [string]$SessionDir, $Check)
+    $answer = {
+        param($kind, $why, $code = '')
+        if ($kind -ne 'Eligible') { Write-Log "未提出終了のボタンを出さない（$kind$(if ($code) { "/$code" })）: $why" }
+        [pscustomobject]@{ Eligible = ($kind -eq 'Eligible'); Kind = $kind; Code = $code; Reason = $why; ScanFailed = ($kind -eq 'Error') }
+    }
+    if ((Get-NowText 'yyyy_MM_dd') -ne $FolderName.Substring(9)) { return (& $answer 'NotEligible' '日付が変わった') }
+    try { $locked = Test-CaptureExitLocked $FolderName } catch { return (& $answer 'Error' "退出の目印を確認できない: $($_.Exception.Message)" 'state_unreadable') }
+    if ($locked) { return (& $answer 'NotEligible' '退出が確定している') }
+    try { $warning = Test-CaptureWarningPending $SessionDir } catch { return (& $answer 'Error' "警告の記録を確認できない: $($_.Exception.Message)" 'state_unreadable') }
+    if ($warning) { return (& $answer 'NotEligible' '試験中の警告が残っている') }
+    try { $state = Get-CaptureWorkflow $FolderName } catch { return (& $answer 'Error' "提出状態の記録が壊れている: $($_.Exception.Message)" 'state_corrupt') }
+    if ($state.latest -or $state.pending) { return (& $answer 'NotEligible' '提出の記録がある（提出済み・USB 未完了）') }
+    if ($state.resubmission -and @($state.resubmission.old_zips).Count -gt 0) { return (& $answer 'NotEligible' '前回の提出 ZIP の片付けが残っている') }
+    $historyDir = Join-Path $script:SubmissionHistoryRoot $FolderName
+    try {
+        if ([IO.Directory]::Exists($historyDir) -and @([IO.Directory]::GetFiles($historyDir, '*.zip.ok')).Count -gt 0) {
+            return (& $answer 'NotEligible' '提出に成功した記録がある')
+        }
+    } catch { return (& $answer 'Error' "提出回数の記録を確認できない: $($_.Exception.Message)" 'state_unreadable') }
+    if (-not [IO.Directory]::Exists($AnswerDir)) { return (& $answer 'Error' "解答用フォルダが見つからない: $AnswerDir" 'folder_missing') }
+    try {
+        $zipPattern = '^' + [regex]::Escape($FolderName) + '_[0-9]{6}\.zip$'
+        $zips = @([IO.Directory]::GetFiles($AnswerDir, '*.zip') | Where-Object { [IO.Path]::GetFileName($_) -match $zipPattern })
+    } catch { return (& $answer 'Error' "解答用フォルダの ZIP を列挙できない: $($_.Exception.Message)" 'zip_enum_failed') }
+    if ($zips.Count -gt 0) { return (& $answer 'NotEligible' '提出用 ZIP が解答用フォルダにある') }
+    $live = Get-LiveCaptureStatus $SessionDir
+    if (-not $live -or $live.STATE -ne 'RUNNING') { return (& $answer 'NotEligible' '撮影中であることを確認できない') }
+    if (@($Check.AnswerFiles).Count -gt 0) { return (& $answer 'NotEligible' '解答ファイルがある') }
+    if (@($Check.Issues | Where-Object { $_.Fix }).Count -gt 0) { return (& $answer 'NotEligible' '取り出し・コピーなどで直せる解答の候補がある') }
+    $scan = Find-AnswerLikeFiles -Root $AnswerDir
+    if (-not $scan.Ok) {
+        $code = $(if (-not [IO.Directory]::Exists($AnswerDir)) { 'folder_missing' } else { 'folder_access_failed' })
+        return (& $answer 'Error' "解答用フォルダを確認できない: $($scan.Error)" $code)
+    }
+    if ($scan.Files.Count -gt 0) { return (& $answer 'NotEligible' "解答らしいファイルがある: $($scan.Files[0])") }
+    return (& $answer 'Eligible' '')
+}
+
+function Show-NoSubmissionScanError {
+    # 確かめられないときの学生向けの案内（原因の区分ごと）．詳しい原因は TA 向けの詳細とログ．
+    param($Result, [string]$AnswerDir)
+    $title = @{
+        folder_missing = '解答用フォルダが見つかりません'
+        folder_access_failed = '解答用フォルダを開けません'
+        zip_enum_failed = '解答用フォルダの中身を確認できません'
+        state_corrupt = '試験の記録を読み取れません'
+        state_unreadable = '試験の記録を確認できません'
+    }[[string]$Result.Code]
+    if (-not $title) { $title = '解答用フォルダの中身を確認できません' }
+    Stop-WithError -Title $title -Guide 'none' -Detail @("区分: $($Result.Code)", $Result.Reason, "解答用フォルダ: $AnswerDir") `
+        -Hint @('試験は終了していません．撮影したデータも消していません．', 'TA が解答用フォルダと記録を確認します．')
+}
+
+function Get-SessionImageCount {
+    param([string]$SessionDir, [string]$StudentId)
+    $pattern = '^' + [regex]::Escape($StudentId) + '_[0-9]{3,}_[0-9]{6}\.jpg$'
+    try {
+        return @(Get-ChildItem -LiteralPath $SessionDir -File -Filter '*.jpg' -Force -ErrorAction Stop | Where-Object { $_.Name -match $pattern }).Count
+    } catch {
+        return -1
+    }
+}
+
+function Confirm-NoSubmissionExit {
+    # 確認画面 → 確定直前の再確認 → 終了．終了したら戻らない（exit 0）．やめた・取りやめたときは $false．
+    param([string]$FolderName, [string]$AnswerDir, [string]$SessionDir, [string]$StudentId, [string]$MonthDay, [string[]]$TargetPaths)
+
+    Set-CaptureStage -Title '提出せずに試験を終了しますか？' `
+        -Description '解答ファイルを1つも提出せずに試験を終了します．終了を確定すると撮影が停止します．試験を再開するにはTAの許可が必要です．' `
+        -Tone Warning -Step 4
+    # 初期フォーカスと Enter は「戻る」．確定は赤いボタンをクリックしたときだけ．
+    $id = Start-CapturePrompt -Text '提出せずに試験を終了しますか？' -Choices ([ordered]@{ back = '戻る'; yes = '提出せずに終了を確定する' }) `
+        -Primary 'yes' -Caution -Focus 'back'
+    $reply = Receive-CapturePrompt -Id $id
+    if ($reply.Value -ne 'yes') {
+        Write-Log '未提出終了: 確認画面で「戻る」（撮影は続く）'
+        return $false
+    }
+
+    Set-CaptureStage -Title '終了の前にもう一度確認しています' -Description 'このまま待ってください．画面は閉じないでください．' -Step 4
+    $check = Get-SubmissionCheck -AnswerDir $AnswerDir -StudentId $StudentId -MonthDay $MonthDay -SaveDir $SessionDir -Deep
+    $again = Get-NoSubmissionEligibility -FolderName $FolderName -AnswerDir $AnswerDir -SessionDir $SessionDir -Check $check
+    if (-not $again.Eligible) {
+        Write-Log "未提出終了を取りやめ（確定直前の再確認）: $($again.Reason)"
+        if ($again.Kind -eq 'Error') { Show-NoSubmissionScanError -Result $again -AnswerDir $AnswerDir }
+        Set-CaptureStage -Title '試験は終了していません' -Description '解答用フォルダなどの状態が変わったため，終了を取りやめました．' -Tone Warning -Step 2
+        Write-CaptureStateCallout
+        Write-CaptureCallout -Tone Info -Lines @('「提出前の確認に戻る」を押して，表示された内容を確かめてください．')
+        Write-CaptureDetail "取りやめた理由: $($again.Reason)"
+        [void](Read-CaptureChoice -Text '' -Choices ([ordered]@{ next = '提出前の確認に戻る' }) -Primary 'next')
+        return $false
+    }
+
+    Invoke-NoSubmissionExit -FolderName $FolderName -AnswerDir $AnswerDir -SessionDir $SessionDir -StudentId $StudentId -TargetPaths $TargetPaths
+}
+
+function Start-AnswerFolderWatch {
+    # 解答用フォルダ全体（サブフォルダを含む）の作成・変更・名前の変更を，終了処理の間だけ見張る．
+    # 探したあとに保存されたファイルも見落とさないため．見張りを始められなければ $null（呼び出し側で中止する）．
+    param([string]$AnswerDir)
+    try {
+        $watcher = New-Object IO.FileSystemWatcher
+        $watcher.Path = $AnswerDir
+        $watcher.IncludeSubdirectories = $true
+        $watcher.InternalBufferSize = 65536
+        $watcher.NotifyFilter = [IO.NotifyFilters]'FileName, DirectoryName, LastWrite, Size'
+        $tag = 'NoSubmissionWatch_' + [guid]::NewGuid().ToString('N')
+        foreach ($name in 'Created', 'Changed', 'Renamed', 'Error') {
+            [void](Register-ObjectEvent -InputObject $watcher -EventName $name -SourceIdentifier "$tag.$name")
+        }
+        $watcher.EnableRaisingEvents = $true
+        return [pscustomobject]@{ Watcher = $watcher; Tag = $tag }
+    } catch {
+        Write-Log "解答用フォルダの見張りを始められない: $($_.Exception.Message)"
+        return $null
+    }
+}
+
+function Stop-AnswerFolderWatch {
+    # 見張りを止め，見張っている間に起きた出来事のうち，解答らしいファイルにかかわるものを返す．
+    # 見張りが追いつかなかった（Error）ときは，確かめられなかったとして Overflow を返す．
+    param($Watch)
+    $hits = New-Object System.Collections.Generic.List[string]
+    $overflow = $false
+    if (-not $Watch) { return [pscustomobject]@{ Hits = @(); Overflow = $true } }
+    try { $Watch.Watcher.EnableRaisingEvents = $false } catch {}
+    Start-Sleep -Milliseconds 300
+    foreach ($evt in @(Get-Event | Where-Object { $_.SourceIdentifier -like "$($Watch.Tag).*" })) {
+        if ($evt.SourceIdentifier -like '*.Error') { $overflow = $true }
+        else {
+            $path = [string]$evt.SourceEventArgs.FullPath
+            $lower = $path.ToLowerInvariant()
+            $isDir = $false
+            try { $isDir = [IO.Directory]::Exists($path) } catch {}
+            if ($isDir -or $script:AnswerLikeExtensions -contains [IO.Path]::GetExtension($lower) -or $lower -match '\.(py|cpp|c|cc|cxx)\.(txt|text)$') {
+                $hits.Add("$($evt.SourceEventArgs.ChangeType): $path")
+            }
+        }
+        Remove-Event -EventIdentifier $evt.EventIdentifier -ErrorAction SilentlyContinue
+    }
+    foreach ($name in 'Created', 'Changed', 'Renamed', 'Error') { Unregister-Event -SourceIdentifier "$($Watch.Tag).$name" -ErrorAction SilentlyContinue }
+    try { $Watch.Watcher.Dispose() } catch {}
+    return [pscustomobject]@{ Hits = @($hits); Overflow = $overflow }
+}
+
+function Invoke-NoSubmissionExit {
+    # 順番：撮影プロセスを特定 → 解答用フォルダの見張りを開始 → 終了開始を記録 → もう一度全体を探す
+    #       → 退出の目印 → 撮影の停止を確認 → もう一度全体を探す・見張りの結果を確かめる → 完了を記録 → 完了画面
+    # 解答らしいファイルが見つかった・確かめられなかったときは，成功扱いにしない．
+    param([string]$FolderName, [string]$AnswerDir, [string]$SessionDir, [string]$StudentId, [string[]]$TargetPaths)
+
+    Set-CaptureStage -Title '試験を終了しています' -Description '撮影を止めています．このまま待ってください．画面は閉じないでください．' -Step 4
+    $recordPath = Get-CaptureNoSubmissionPath $FolderName
+
+    $identity = Get-CaptureProcessIdentity -SessionDir $SessionDir -ScriptPaths $TargetPaths
+    if ($identity.State -ne 'Running') {
+        Write-Log "未提出終了を取りやめ: 撮影プロセスを特定できない / $($identity.State) / $($identity.Reason)"
+        Stop-WithError -Title '撮影の状態を確認できません' -Guide 'none' -Detail @($identity.Reason) `
+            -Hint @('試験は終了していません．TA が撮影の状態を確認します．')
+    }
+    $watch = Start-AnswerFolderWatch -AnswerDir $AnswerDir
+    if (-not $watch) {
+        Stop-WithError -Title '解答用フォルダの中身を確認できません' -Guide 'none' -Detail @('解答用フォルダの見張りを始められない') `
+            -Hint @('試験は終了していません．TA が解答用フォルダを確認します．')
+    }
+    $imageCount = Get-SessionImageCount -SessionDir $SessionDir -StudentId $StudentId
+
+    try {
+        Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'requested' -Data @{
+            reason = 'no_answer_files'; requested_by = 'student'; session_dir = $SessionDir; answer_dir = $AnswerDir
+            image_count = $imageCount; capture_pid = $identity.ProcessId; submit_version = $script:ScriptVersion
+        }
+        Write-Log "未提出終了: 開始 / 学籍番号 $StudentId / 理由 解答ファイルなし（学生の操作） / 撮影画像 $imageCount 枚 / 撮影 PID $($identity.ProcessId) / 記録 $recordPath"
+    } catch {
+        [void](Stop-AnswerFolderWatch $watch)
+        Write-Log "未提出終了: 記録を書けない / $($_.Exception.Message)"
+        Stop-WithError -Title '試験の終了を記録できませんでした' -Guide 'none' -Detail @($_.Exception.Message, "記録: $recordPath") `
+            -Hint @('試験は終了していません．TA が記録の場所を確認します．')
+    }
+
+    # 退出の目印を書く直前に，見張りを続けたまま全体をもう一度探す．
+    $last = Find-AnswerLikeFiles -Root $AnswerDir
+    if (-not $last.Ok -or $last.Files.Count -gt 0) {
+        [void](Stop-AnswerFolderWatch $watch)
+        $why = $(if (-not $last.Ok) { "解答用フォルダを確認できない: $($last.Error)" } else { "解答らしいファイルがある: $($last.Files[0])" })
+        try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'cancelled' -Data @{ why = $why } } catch {}
+        Write-Log "未提出終了を取りやめ（目印の直前）: $why"
+        if (-not $last.Ok) {
+            Show-NoSubmissionScanError -Result ([pscustomobject]@{ Code = 'folder_access_failed'; Reason = $why }) -AnswerDir $AnswerDir
+        }
+        Set-CaptureStage -Title '試験は終了していません' -Description '解答用フォルダに解答らしいファイルが見つかったため，終了を取りやめました．' -Tone Warning -Step 2
+        Write-CaptureStateCallout
+        Write-CaptureDetail "取りやめた理由: $why"
+        [void](Read-CaptureChoice -Text '' -Choices ([ordered]@{ next = '提出前の確認に戻る' }) -Primary 'next')
+        return $false
+    }
+
+    # 目印を書く直前に，撮影がまだ「撮影中」であることも確かめる（プロセスが残っていても撮影が止まっていれば終了しない）．
+    $liveNow = Get-LiveCaptureStatus $SessionDir
+    if (-not $liveNow -or $liveNow.STATE -ne 'RUNNING' -or [int]$liveNow.PID -ne [int]$identity.ProcessId) {
+        [void](Stop-AnswerFolderWatch $watch)
+        $why = "撮影中であることを確認できない（STATE=$(if ($liveNow) { $liveNow.STATE } else { 'なし' })）"
+        try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'cancelled' -Data @{ why = $why } } catch {}
+        Write-Log "未提出終了を取りやめ（目印の直前）: $why"
+        Stop-WithError -Title '撮影の状態を確認できません' -Guide 'none' -Detail @($why) `
+            -Hint @('試験は終了していません．TA が撮影の状態を確認します．')
+    }
+
+    try {
+        Set-CaptureExitMarker -FolderName $FolderName -DeleteImages:$false -Reason 'no_submission'
+    } catch {
+        [void](Stop-AnswerFolderWatch $watch)
+        Write-Log "未提出終了: 退出の目印を書けない / $($_.Exception.Message)"
+        try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'cancelled' -Data @{ why = "退出の目印を書けない: $($_.Exception.Message)" } } catch {}
+        Stop-WithError -Title '試験の終了を記録できませんでした' -Guide 'none' -Detail @($_.Exception.Message, "記録: $recordPath") `
+            -Hint @('試験は終了していません．TA が記録の場所を確認します．')
+    }
+
+    $stop = Stop-CaptureSafely -Identity $identity
+    Write-Log "未提出終了: 撮影の停止 = $($stop.Stopped) / $($stop.Reason)"
+    if (-not $stop.Stopped) {
+        [void](Stop-AnswerFolderWatch $watch)
+        try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'stop_failed' -Data @{ capture_pid = $identity.ProcessId; why = $stop.Reason } } catch {}
+        Stop-WithError -Title '撮影を止められませんでした' -Guide 'none' `
+            -Detail @("撮影のプロセス: PID=$($identity.ProcessId)（$($stop.Reason)）", "記録: $recordPath", "撮影データ: $SessionDir") `
+            -Hint @('未提出での終了の記録は残っています．撮影の停止を TA が確認します．', '撮影した画像は消していません．')
+    }
+    $script:CaptureStopped = $true
+
+    # 撮影が止まったあとで，もう一度全体を探し，見張りの結果も確かめる．
+    # 見張りは「完了」を記録したあとの最後の確認まで続ける（確認と記録のあいだの保存も取りこぼさない）．
+    $conflict = {
+        param($scan, $watched, [string]$when)
+        $why = @()
+        if (-not $scan.Ok) { $why += "${when}に解答用フォルダを確認できない: $($scan.Error)" }
+        if ($scan.Files.Count -gt 0) { $why += "${when}に解答らしいファイルがある: $($scan.Files -join ', ')" }
+        if ($watched -and $watched.Hits.Count -gt 0) { $why += "終了処理の間に解答用フォルダで変更があった: $($watched.Hits -join ' ／ ')" }
+        if ($watched -and $watched.Overflow) { $why += '解答用フォルダの見張りが追いつかなかった（または見張れていない）' }
+        return , $why
+    }
+    $showConflict = {
+        param([string[]]$why)
+        try { Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'answer_conflict' -Data @{ why = ($why -join ' / ') } } catch {
+            Write-Log "未提出終了: 競合の記録を書けない / $($_.Exception.Message)"
+        }
+        Write-Log "未提出終了: 解答ファイルとの競合 / $($why -join ' / ')"
+        Stop-WithError -Title '解答ファイルが見つかりました' -Guide 'none' -Detail @($why + @("記録: $recordPath")) `
+            -Hint @('撮影は止まりましたが，未提出での終了は完了していません．', '解答ファイルは消していません．TA が確認し，必要なら 1_start.bat から再開を許可します．')
+    }
+    $why = & $conflict (Find-AnswerLikeFiles -Root $AnswerDir) $null '停止後'
+    if ($why.Count) {
+        [void](Stop-AnswerFolderWatch $watch)
+        & $showConflict $why
+    }
+
+    # 二段階で記録する：finalizing（撮影は止まった・まだ完了ではない）→ 最後の確認 → completed．
+    # 途中で止まった（PC が落ちた・画面が閉じられた）ときは finalizing のまま残り，開き直しても完了とは扱わない（TA）．
+    $afterCount = Get-SessionImageCount -SessionDir $SessionDir -StudentId $StudentId
+    try {
+        Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'finalizing' -Data @{ image_count = $afterCount; forced_stop = $stop.Forced }
+    } catch {
+        [void](Stop-AnswerFolderWatch $watch)
+        Write-Log "未提出終了: 撮影は止まったが記録を書けない / $($_.Exception.Message)"
+        Stop-WithError -Title '終了の記録を保存できませんでした' -Guide 'none' `
+            -Detail @($_.Exception.Message, "記録: $recordPath", "撮影データ（消していない）: $SessionDir（$afterCount 枚）") `
+            -Hint @('撮影は止まりましたが，未提出での終了は完了と記録されていません．TA が記録を確認します．')
+    }
+    # 最後の確認：もう一度全体を探し，見張りを止めて結果を確かめる（見張りは終了処理の最初からここまで続けている）．
+    # 見つかったら answer_conflict を記録し，完了画面は出さない．
+    # （この確認より後に作られたファイルは，退出の操作のあとのものとして扱う．README の「確かめられないこと」）
+    $finalScan = Find-AnswerLikeFiles -Root $AnswerDir
+    $watched = Stop-AnswerFolderWatch $watch
+    $why = & $conflict $finalScan $watched '最後の確認'
+    if ($why.Count) { & $showConflict $why }
+    try {
+        Add-CaptureNoSubmissionEvent -FolderName $FolderName -Event 'completed' -Data @{ image_count = $afterCount; forced_stop = $stop.Forced }
+    } catch {
+        Write-Log "未提出終了: 撮影は止まったが完了の記録を書けない / $($_.Exception.Message)"
+        Stop-WithError -Title '終了の記録を保存できませんでした' -Guide 'none' `
+            -Detail @($_.Exception.Message, "記録: $recordPath", "撮影データ（消していない）: $SessionDir（$afterCount 枚）") `
+            -Hint @('撮影は止まりましたが，未提出での終了は完了と記録されていません．TA が記録を確認します．')
+    }
+    Write-Log "未提出終了: 完了 / 学籍番号 $StudentId / 撮影画像 $afterCount 枚（消していない） / 強制停止=$($stop.Forced)"
+
+    Set-CaptureStage -Title '今日の試験は終了です' -Description '操作が終わりました．TAに申告して退出してください．' `
+        -Phase '4' -Status '未提出で終了' -Strong -Topic 'no_submission'
+    Write-CaptureCallout -Tone Info -Title '補足' -Lines @('Wi-Fi・Bluetoothは教室を出てからONにしてください．')
+    Write-CaptureDetail "未提出で終了 / 学籍番号 $StudentId / $(Get-NowText 'yyyy-MM-dd HH:mm:ss')"
+    Write-CaptureDetail "撮影データ（消していない）: $SessionDir（$afterCount 枚）"
+    Write-CaptureDetail "記録: $recordPath"
+    Wait-CaptureClose
+    exit 0
+}
+
+# =========================================================
 # ここから本処理
 # =========================================================
 $workflowLock = $null
@@ -2887,6 +3252,7 @@ try {
         } catch {}
     }
     $targetPaths = @($targetPaths | Select-Object -Unique)
+    $script:CaptureScriptPaths = $targetPaths          # 撮影プロセスを特定するときに使う（この撮影の script のパス）
 
     $studentId = $sessionDirs[0].Name.Substring(0, 8)
     $expectedName = "${studentId}_${todayStr}"
@@ -2907,7 +3273,29 @@ try {
     # 撮影中（RUNNING）を確認できたとき，または撮影のプロセスを確認できないときだけ，エラー画面に撮影の状態を出す．
     $script:CaptureStateKnown = (-not $initialLive) -or ($initialLive.STATE -eq 'RUNNING')
     $script:ActiveWorkflow = Get-CaptureWorkflow $expectedName
+    if ([IO.File]::Exists((Get-CaptureResumeMarker $expectedName)) -and -not [IO.File]::Exists((Get-CaptureExitMarker $expectedName))) {
+        Stop-WithError -Title 'TA の許可による再開が終わっていません' -Guide 'none' `
+            -Detail @("再開中の目印: $(Get-CaptureResumeMarker $expectedName)") `
+            -Hint @('撮影の再開を確かめられないまま止まっています．TA と 1_start.bat を開き，もう一度再開を許可してください．')
+    }
     if (Test-Path -LiteralPath (Get-CaptureExitMarker $expectedName) -PathType Leaf) {
+        if ((Get-CaptureExitReason $expectedName) -eq 'no_submission') {
+            $noSubmissionState = '記録を読めない'
+            try { $noSubmissionState = [string](Get-CaptureNoSubmissionRecord $expectedName).state } catch { Write-Log "未提出終了の記録を読めない: $($_.Exception.Message)" }
+            if ($noSubmissionState -eq 'completed') {
+                Stop-WithError -Title '未提出で試験を終了しています' -Guide 'none' `
+                    -Detail @("未提出終了の記録: $(Get-CaptureNoSubmissionPath $expectedName)（状態 $noSubmissionState）") `
+                    -Hint @('提出や再開には TA の許可が必要です．', 'TA は 1_start.bat から TA 用 USB と PIN で再開を許可できます．')
+            }
+            # 完了の記録がない（競合・停止の失敗・記録の失敗）：終了したとは扱わない．
+            Write-Log "未提出終了が完了していない状態で提出画面が開かれた / 状態 $noSubmissionState"
+            $stopHint = $(if ($noSubmissionState -in 'stop_failed', 'requested', '記録を読めない', '') {
+                '撮影が止まっていない可能性があります．上部のバーが残っていないか TA が確認します．'
+            } else { '撮影は止まっています．' })
+            Stop-WithError -Title '未提出での終了が完了していません' -Guide 'none' `
+                -Detail @("未提出終了の記録: $(Get-CaptureNoSubmissionPath $expectedName)（状態 $noSubmissionState）") `
+                -Hint @("試験の終了は確定していません．$stopHint", 'TA が記録と解答用フォルダを確認し，1_start.bat から再開を許可します．')
+        }
         Stop-WithError -Title '退出確定済みです．自分では再提出できません．' `
             -Hint @('再開が必要な場合は TA と 1_start.bat を開いてください．')
     }
@@ -3075,26 +3463,50 @@ try {
             }
 
             $ngItems = @($check.Issues | Where-Object { $_.Level -eq 'NG' })
+            $noSubmission = $null
+            if (@($check.AnswerFiles).Count -eq 0) {
+                # 解答ファイルが0個に見えるとき，「本当にない」のか「中を確かめられない」のかを区別する．
+                $scan = Find-AnswerLikeFiles -Root $answerDir
+                if (-not $scan.Ok) {
+                    $code = $(if (-not [IO.Directory]::Exists($answerDir)) { 'folder_missing' } else { 'folder_access_failed' })
+                    Show-NoSubmissionScanError -Result ([pscustomobject]@{ Code = $code; Reason = $scan.Error }) -AnswerDir $answerDir
+                }
+                $noSubmission = Get-NoSubmissionEligibility -FolderName $expectedName -AnswerDir $answerDir -SessionDir $saveDir -Check $check
+                if ($noSubmission.Kind -eq 'Error') { Show-NoSubmissionScanError -Result $noSubmission -AnswerDir $answerDir }
+            }
             # 「今やること」を先に，結果を色付きの枠で，ファイルの一覧はその下に出す．
-            if ($ngItems.Count -gt 0) {
+            if ($noSubmission -and $noSubmission.Eligible) {
+                Set-CaptureStage -Title '解答ファイルがありません' -Tone Warning -Step 2 `
+                    -Description '解答用フォルダに解答ファイルが見つかりませんでした．解答を提出する場合は，解答用フォルダにファイルを保存してください．1問も提出せずに試験を終了する場合は，下のボタンを押してください．'
+            } elseif ($ngItems.Count -gt 0) {
                 Set-CaptureStage -Title '提出前の確認：直す項目があります' -Description '赤い枠の項目を直して保存し，エディタを閉じてから「再確認」を押してください．' -Tone Warning -Step 2 -Action Self
             } else {
                 Set-CaptureStage -Title '提出前の確認' -Description '内容を確かめて，よければ右下の「提出する」を押してください．' -Step 2
             }
             # 撮影が止まっていれば，この画面でも気づけるようにする（動いているときは何も出さない）．
             Write-CaptureStateCallout -OnlyProblems
-            Show-SubmissionCheck $check
+            if (-not ($noSubmission -and $noSubmission.Eligible)) { Show-SubmissionCheck $check }
             if ($ngItems.Count -eq 0) { Write-SubmissionAttempt -FolderName $expectedName }
             Write-Host "学籍番号　$studentId" -ForegroundColor Cyan
             Write-Host "解答用フォルダ　$placeLabel の $expectedName" -ForegroundColor Cyan
             Write-FolderContents $answerDir
 
-            $choices = [ordered]@{ q = '提出をやめる'; o = '解答用フォルダを開く'; f = '修正案をもう一度見る' }
+            $choices = [ordered]@{ q = '提出をやめる'; o = '解答用フォルダを開く' }
+            if ($noSubmission -and $noSubmission.Eligible) {
+                # 赤い枠のボタンは左端（主ボタンの「再確認」から離す）．押すと必ず確認画面が出る．
+                $choices.noexit = '提出せずに試験を終了する'
+            } elseif ($script:DeclinedFixes.Count -gt 0) {
+                # 見送った修正案があるときだけ出す（なければ同じ画面の「再確認」と同じ意味になるため）．
+                $choices.f = '修正案をもう一度見る'
+            }
             if ($script:ActiveWorkflow.latest) { $choices.keep = '再提出せずに退出する' }
             $choices.recheck = '再確認'
-            $tones = @{ recheck = 'Primary' }
+            $tones = @{ recheck = 'Primary'; noexit = 'Danger' }
             $primary = 'recheck'
             $instruction = '赤い項目を直してから「再確認」を押してください．'
+            if ($noSubmission -and $noSubmission.Eligible) {
+                $instruction = '解答を保存したら「再確認」を押してください．'
+            }
             if ($ngItems.Count -eq 0) {
                 $choices.y = '提出する'
                 $tones = @{ recheck = 'Normal'; y = 'Success' }
@@ -3105,6 +3517,11 @@ try {
             switch ($action) {
                 'o' { Open-SubmissionFolderForRepair -AnswerDir $answerDir -SessionDir $saveDir }
                 'f' { $script:DeclinedFixes = @{} }
+                'noexit' {
+                    # 戻った・取りやめたときは提出前の確認からやり直す．終了したときはここに戻らない（exit 0）．
+                    [void](Confirm-NoSubmissionExit -FolderName $expectedName -AnswerDir $answerDir -SessionDir $saveDir `
+                        -StudentId $studentId -MonthDay $monthDay -TargetPaths $targetPaths)
+                }
                 'keep' { Exit-KeepingSubmission }
                 'q' {
                     if (Read-CaptureConfirmation -Text '撮影を続けたまま，この提出操作をやめますか？' -Confirm '提出をやめる' -Back '確認に戻る') {

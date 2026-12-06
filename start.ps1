@@ -1,7 +1,7 @@
 ﻿#requires -Version 5.1
 # =========================================================
 # 画面キャプチャ システム起動（1_start.bat から呼ばれる）
-#   版: 2026.12.06a
+#   版: 2026.12.06e
 # =========================================================
 param([switch]$ResumeSubmission)
 
@@ -10,7 +10,7 @@ $ErrorActionPreference = 'Stop'
 # 解答ファイルの拡張子（表示用）．どの試験でも .py と .cpp の両方に対応する
 $AnswerExtText = '.py / .cpp'
 
-$script:ScriptVersion = '2026.12.06a'
+$script:ScriptVersion = '2026.12.06e'
 
 if (-not (Get-Command Set-CaptureStage -ErrorAction SilentlyContinue)) {
     & (Join-Path $PSScriptRoot 'launch.ps1') -Mode Start -ResumeSubmission:$ResumeSubmission
@@ -177,6 +177,7 @@ function Stop-WithError {
         [switch]$SelfFix,
         [string]$Guide = ''
     )
+    if ($Guide -eq 'none') { $Guide = '' }      # エラーの画面では「エラーが出た場合」を案内する
     $kind = $(if ($SelfFix) { 'SELF' } else { 'TA' })
     Write-Log "FATAL[$kind]: $Title / 詳細: $(@($Detail | Where-Object { $_ }) -join ' / ') / 案内: $(@($Hint | Where-Object { $_ }) -join ' / ')"
 
@@ -666,7 +667,8 @@ function Confirm-StartupRecovery {
     param([string]$SaveDir, [bool]$AfterExit, [bool]$WarningPending)
     if ($afterExit -or $warningPending) {
         if (Get-LiveCaptureStatus $saveDir) {
-            if ($afterExit) {
+            # 退出の目印があるのに撮影が動いている＝退出の処理中．再開の途中（exit.resuming だけ）なら TA の許可に進む．
+            if ($afterExit -and (Test-Path -LiteralPath (Get-CaptureExitMarker (Split-Path -Leaf $saveDir)) -PathType Leaf)) {
                 Stop-WithError -Title '退出の処理が進行中です．' -Hint @('撮影バーが消えてから TA と再度起動してください．')
             }
             if (Test-Path -LiteralPath (Join-Path $saveDir 'session.dat') -PathType Leaf) {
@@ -674,6 +676,9 @@ function Confirm-StartupRecovery {
             }
         }
         $reason = '退出が確定しています．手を挙げて TA を呼んでください．'
+        if ($afterExit -and (Get-CaptureExitReason (Split-Path -Leaf $saveDir)) -eq 'no_submission') {
+            $reason = '未提出で試験を終了しています．再開するには TA の許可が必要です．手を挙げて TA を呼んでください．'
+        }
         if ($warningPending) { $reason = '試験中の警告記録が残っています．手を挙げて TA を呼んでください．' }
         $pin = Read-CaptureTaApproval -Title '再開には TA の許可が必要です' -Description $reason -Back '起動をやめる' -RequireShortcut
         if ($null -eq $pin) { return $false }
@@ -883,7 +888,8 @@ try {
 
     $expectedFolderName = "${studentId}_${todayStr}"
     $exitMarker = Get-CaptureExitMarker $expectedFolderName
-    $afterExit = Test-Path -LiteralPath $exitMarker -PathType Leaf
+    # 退出が確定している，または TA の許可による再開が途中で止まっている（exit.resuming）．どちらも TA の許可が要る．
+    $afterExit = Test-CaptureExitLocked $expectedFolderName
     $warningPending = Test-CaptureWarningPending $saveDir
     if (-not (Confirm-StartupRecovery -SaveDir $saveDir -AfterExit $afterExit -WarningPending $warningPending)) { exit 0 }
 
@@ -1047,6 +1053,14 @@ try {
 
     $examProof = Initialize-CaptureExam -ConfigPath (Join-Path $PSScriptRoot 'capture_exam.json') `
         -SessionDir $saveDir -Date $todayStr.Replace('_','-') -RestoringZip $pendingRestoreZip
+    # 試験コードは撮影画像の下に試験ごとの印を入れ，試験後の検査で照合するためのもの．
+    # 配布フォルダに capture_exam.json がないと印は入らない．試験は止めないが，正常とは扱わず TA に知らせて記録する．
+    if ($examProof) {
+        Write-Log "試験コード: $($examProof.challenge) / 試験日 $($examProof.exam_date) / exam_id $($examProof.exam_id)"
+    } else {
+        Write-Log 'WARN: 試験コード未設定（capture_exam.json がない）．撮影画像に試験コードの印が入らない'
+        Add-Warning '試験コードが設定されていません（配布フォルダに capture_exam.json がありません）．撮影は続けられますが，撮影画像に試験コードの印が入りません．'
+    }
 
     # ZIPから復元する．元ZIPの削除は撮影再開を確認してから行う．
     # -----------------------------------------------------
@@ -1138,9 +1152,30 @@ try {
         [void](Start-CaptureResubmission -FolderName $expectedFolderName -WithoutPreviousImages:$freshAfterExit)
         Write-Log '再提出に向けて再開'
     }
+    $resumingNoSubmission = $false
+    $resumeApprovalId = ''
     if ($afterExit) {
-        Remove-Item -LiteralPath $exitMarker -Force -ErrorAction Stop
-        Write-Log 'TA の許可で退出確定を解除'
+        # 順番：① TA の許可を記録 → ② 退出の目印を「再開中（exit.resuming）」に切り替え → ③ 撮影を起動
+        #       → ④ 撮影が動いたことを確かめてから再開を記録し，exit.resuming を外す．
+        # 途中で止まっても exit.confirmed か exit.resuming が残り，次の起動では新しい TA の許可が要る（許可は使い回さない）．
+        $resumingNoSubmission = (Get-CaptureExitReason $expectedFolderName) -eq 'no_submission'
+        $resumeApprovalId = [guid]::NewGuid().ToString('N')
+        Write-Log "TA の許可: 再開 / 許可番号 $resumeApprovalId / 退出の種類 $(Get-CaptureExitReason $expectedFolderName)"
+        if ($resumingNoSubmission) {
+            try {
+                Add-CaptureNoSubmissionEvent -FolderName $expectedFolderName -Event 'ta_approved_resume' -Data @{ approval_id = $resumeApprovalId }
+            } catch {
+                Stop-WithError -Title 'TA の許可を記録できませんでした' -Detail @($_.Exception.Message) `
+                    -Hint @('試験は再開していません（退出の状態のままです）．TA が記録の場所を確認します．')
+            }
+        }
+        try {
+            [void](Enter-CaptureResume -FolderName $expectedFolderName -ApprovalId $resumeApprovalId)
+        } catch {
+            Stop-WithError -Title '再開の準備ができませんでした' -Detail @($_.Exception.Message) `
+                -Hint @('試験は再開していません（退出の状態のままです）．TA がもう一度 1_start.bat から許可してください．')
+        }
+        Write-Log 'TA の許可で退出の目印を「再開中」に切り替え（撮影の再開を確かめるまで残す）'
     }
 
     $pidFile = Join-Path $saveDir 'capture_pid.txt'
@@ -1265,6 +1300,22 @@ try {
 
     $captureMode = [string]$statusInfo['MODE']
     Write-Log "撮影を確認: PID $($captureProcess.Id) / MODE=$captureMode / $($statusInfo['WIN32'])"
+    if ($resumeApprovalId) {
+        # 撮影が動いたことを確かめた → 再開を記録し，同じ許可の「再開中」の目印を外す．
+        if ($resumingNoSubmission) {
+            try {
+                Add-CaptureNoSubmissionEvent -FolderName $expectedFolderName -Event 'resumed_by_ta' -Data @{ capture_pid = $captureProcess.Id; approval_id = $resumeApprovalId }
+            } catch {
+                Add-Warning "未提出終了の記録に撮影の再開を書き込めませんでした（$($_.Exception.Message)）．"
+            }
+        }
+        try {
+            Complete-CaptureResume -FolderName $expectedFolderName -ApprovalId $resumeApprovalId
+            Write-Log "TA の許可による再開が完了 / 許可番号 $resumeApprovalId"
+        } catch {
+            Add-Warning "再開の記録を完了できませんでした（$($_.Exception.Message)）．提出の前に TA が確認してください．"
+        }
+    }
 
     if ($answerDir -and $statusInfo['STATE'] -eq 'RUNNING') {
         try {
@@ -1300,7 +1351,7 @@ try {
         $folderLines = @("$placeLabel の「$expectedFolderName」", '解答ファイルはこのフォルダの中に保存します．フォルダの場所と名前は変えないでください．')
         if ($answerMovedFrom) { $folderLines += '移動後の解答用フォルダが見つかったので，こちらを使います．' }
         Write-CaptureCallout -Tone Info -Title '解答用フォルダ（保存場所）' -Lines $folderLines
-        Write-CaptureCallout -Tone Info -Title '提出するとき' -Lines @('解答を保存してエディタを閉じ，2_submit.bat を開きます（マニュアル 3）．')
+        Write-CaptureCallout -Tone Info -Title '提出するとき' -Lines @('解答を保存してエディタを閉じ，2_submit.bat を開きます（問題用紙「③ 提出・退室」）．')
         Write-CaptureDetail $answerDir
     } else {
         Set-CaptureStage -Title $readyTitle -Description '撮影は続いています．解答用フォルダを確認するため，手を挙げて TA を呼んでください．' -Tone Warning -Step 4 -Action TA -Guide '4-6'

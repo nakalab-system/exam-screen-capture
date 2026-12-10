@@ -358,7 +358,9 @@ function Show-CaptureInterface {
                     [void]$actions.Children.Add((New-ScreenButton -Label '設定を開く' -Uri $card.Settings -Context $card.Title))
                 }
                 if ($card.Action) {
-                    $buttonLabel = if ($card.Action -like 'ai_*') { 'AIアプリを終了' } else { 'アプリに終了を依頼' }
+                    $buttonLabel = if ($card.Action -like 'ai_*') { 'AIアプリを終了' }
+                        elseif ($card.Action -like 'jupyter_*') { 'Jupyter を終了' }
+                        else { 'アプリに終了を依頼' }
                     [void]$actions.Children.Add((New-ScreenButton -Label $buttonLabel -Value $card.Action -Context $card.Title))
                 }
                 [void]$panel.Children.Add($actions)
@@ -932,6 +934,7 @@ function Write-CapturePromptLog {
     $label = $value
     if ($value -eq 'ta') { $label = 'TA 用ショートカット' }
     elseif ($value -match '^ai_[0-9]+$') { $label = 'AIアプリを終了' }
+    elseif ($value -match '^jupyter_[0-9]+$') { $label = 'Jupyter を終了' }
     elseif ($value -match '^app_[0-9]+$') { $label = 'アプリに終了を依頼' }
     elseif ($info.Choices -and $info.Choices.Contains($value)) { $label = [string]$info.Choices[$value] }
     $message = "操作: 「$label」 ／ 画面: $($info.Stage)"
@@ -1054,6 +1057,7 @@ function Get-CaptureApplicationReview {
             }
             $canClose = $process.MainWindowHandle -ne [IntPtr]::Zero -and -not $isJupyter -and -not $isBrowserTab -and
                 ($name -ne 'pythonw' -or $title -match '\bIDLE\b|Python Shell')
+            if ($kind -eq 'Editor' -and -not $canClose) { continue }
             [pscustomobject]@{ Process = $process; Label = $label; Title = $title; Kind = $kind; CanClose = $canClose }
         } catch {
             Write-Verbose "アプリを確認できませんでした: $($_.Exception.Message)"
@@ -1076,10 +1080,8 @@ function Get-CaptureApplicationReview {
             }
             'Jupyter' {
                 $title = 'Jupyter を終了する'
-                $instruction = 'ノートブックを保存し，Jupyter を起動したターミナルで Ctrl+C を押してください．'
-                $names = $group.Group | ForEach-Object { "$($_.Process.ProcessName)（PID $($_.Process.Id)）" }
-                $note = '起動元が分からないときは，タスク マネージャーの「詳細」で該当する Jupyter を終了してください．' +
-                    [Environment]::NewLine + ($names -join '，')
+                $instruction = '開いているノートブックをすべて保存してから「Jupyter を終了」を押してください．'
+                $note = 'この Jupyter から起動したカーネルや実行中の処理も終了します．'
             }
         }
         [pscustomobject]@{
@@ -1087,7 +1089,8 @@ function Get-CaptureApplicationReview {
             Instruction = $instruction
             Settings = ''
             ConfirmRadio = ''
-            AiProcesses = @(if ($app.Kind -eq 'AI') { $group.Group | ForEach-Object { $_.Process } })
+            Kind = $app.Kind
+            StopTargets = @(if ($app.Kind -in 'AI','Jupyter') { $group.Group | ForEach-Object { $_.Process } })
             Windows = @($group.Group | Where-Object CanClose)
             Note = $note
         }
@@ -1109,6 +1112,77 @@ function Request-StartupWindowClose {
     return $success
 }
 
+function Stop-CaptureJupyterTree {
+    param([Diagnostics.Process]$Root)
+    if (-not ('CaptureReview.ProcessTree' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Collections.Generic;
+using System.ComponentModel;
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+
+namespace CaptureReview {
+    public static class ProcessTree {
+        [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+        private struct Entry {
+            public uint Size, Usage, Id;
+            public UIntPtr Heap;
+            public uint Module, Threads, Parent;
+            public int Priority;
+            public uint Flags;
+            [MarshalAs(UnmanagedType.ByValTStr, SizeConst=260)] public string Name;
+        }
+        [DllImport("kernel32", SetLastError=true)]
+        private static extern SafeFileHandle CreateToolhelp32Snapshot(uint flags, uint id);
+        [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+        private static extern bool Process32FirstW(SafeFileHandle handle, ref Entry entry);
+        [DllImport("kernel32", CharSet=CharSet.Unicode, SetLastError=true)]
+        private static extern bool Process32NextW(SafeFileHandle handle, ref Entry entry);
+
+        public static void Stop(Process root) {
+            if (root.HasExited) return;
+            var children = new Dictionary<int,List<int>>();
+            using (var snapshot = CreateToolhelp32Snapshot(2, 0)) {
+                if (snapshot.IsInvalid) throw new Win32Exception();
+                var entry = new Entry { Size = (uint)Marshal.SizeOf(typeof(Entry)) };
+                if (!Process32FirstW(snapshot, ref entry)) throw new Win32Exception();
+                do {
+                    int parent = (int)entry.Parent;
+                    if (!children.ContainsKey(parent)) children[parent] = new List<int>();
+                    children[parent].Add((int)entry.Id);
+                } while (Process32NextW(snapshot, ref entry));
+                if (Marshal.GetLastWin32Error() != 18) throw new Win32Exception();
+            }
+            StopBranch(root, children, root.SessionId);
+        }
+        private static void StopBranch(Process process, Dictionary<int,List<int>> children, int session) {
+            if (process.HasExited) return;
+            DateTime started = process.StartTime;
+            List<int> ids;
+            if (children.TryGetValue(process.Id, out ids)) {
+                children.Remove(process.Id);
+                foreach (int id in ids) {
+                    Process child;
+                    try { child = Process.GetProcessById(id); }
+                    catch (ArgumentException) { continue; }
+                    using (child) {
+                        if (child.HasExited || child.SessionId != session || child.StartTime < started) continue;
+                        StopBranch(child, children, session);
+                    }
+                }
+            }
+            if (!process.HasExited) process.Kill();
+            if (!process.WaitForExit(1500)) throw new TimeoutException();
+        }
+    }
+}
+'@ -ErrorAction Stop
+    }
+    [CaptureReview.ProcessTree]::Stop($Root)
+}
+
 function Read-CaptureReview {
     param([object[]]$Items, [string]$Title, [string]$Cancel, [string]$Feedback, [switch]$CanRetainSubmission)
 
@@ -1117,7 +1191,7 @@ function Read-CaptureReview {
     $cards = @(for ($i = 0; $i -lt $Items.Count; $i++) {
         $item = $Items[$i]
         $action = ''
-        if ($item.AiProcesses) { $action = "ai_$i" }
+        if ($item.StopTargets) { $action = "$($item.Kind.ToLowerInvariant())_$i" }
         elseif ($item.Windows.Count -gt 0) { $action = "app_$i" }
         @{
             Title = $item.Title; Instruction = $item.Instruction; Note = $item.Note
@@ -1131,20 +1205,28 @@ function Read-CaptureReview {
     $id = Start-CapturePrompt -Text "対応が必要な項目：$($cards.Count) 件" -Cards $cards -Choices $choices -Primary 'recheck'
     $reply = Receive-CapturePrompt -Id $id
     $message = ''
-    if ($reply.Value -match '^ai_([0-9]+)$') {
+    if ($reply.Value -match '^(?:ai|jupyter)_([0-9]+)$') {
         $item = $Items[[int]$Matches[1]]
-        $targets = @($item.AiProcesses)
+        $targets = @($item.StopTargets)
         if ($targets.Count -gt 0) {
-            $name = $targets[0].ProcessName
-            if (Read-CaptureConfirmation -Text "$name を終了します．未保存の内容は失われる場合があります．" -Confirm '終了する' -Caution) {
+            $isJupyter = $item.Kind -eq 'Jupyter'
+            $name = if ($isJupyter) { 'Jupyter' } else { $targets[0].ProcessName }
+            $warning = if ($isJupyter) { 'Jupyter と，そこから起動したカーネルや処理を終了します．ノートブックを保存しましたか？' }
+                else { "$name を終了します．未保存の内容は失われる場合があります．" }
+            if (Read-CaptureConfirmation -Text $warning -Confirm '終了する' -Caution) {
                 $failed = $false
                 foreach ($target in $targets) {
                     try {
                         if ($target.HasExited) { continue }
-                        $target.Kill()
+                        if ($isJupyter) {
+                            # Windows のランチャー配下で動くサーバーも一緒に終了する．
+                            Stop-CaptureJupyterTree -Root $target
+                        } else {
+                            $target.Kill()
+                        }
                         if (-not $target.WaitForExit(1000)) { $failed = $true }
                     } catch {
-                        if (-not $target.HasExited) { $failed = $true }
+                        $failed = $true
                     }
                 }
                 if ($failed) { $message = "$name の終了を確認できませんでした．再確認しても残る場合は TA に知らせてください．" }

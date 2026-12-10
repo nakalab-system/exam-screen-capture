@@ -358,7 +358,8 @@ function Show-CaptureInterface {
                     [void]$actions.Children.Add((New-ScreenButton -Label '設定を開く' -Uri $card.Settings -Context $card.Title))
                 }
                 if ($card.Action) {
-                    [void]$actions.Children.Add((New-ScreenButton -Label 'アプリに終了を依頼' -Value $card.Action -Context $card.Title))
+                    $buttonLabel = if ($card.Action -like 'ai_*') { 'AIアプリを終了' } else { 'アプリに終了を依頼' }
+                    [void]$actions.Children.Add((New-ScreenButton -Label $buttonLabel -Value $card.Action -Context $card.Title))
                 }
                 [void]$panel.Children.Add($actions)
             }
@@ -930,6 +931,7 @@ function Write-CapturePromptLog {
     $value = [string]$Answer.Value
     $label = $value
     if ($value -eq 'ta') { $label = 'TA 用ショートカット' }
+    elseif ($value -match '^ai_[0-9]+$') { $label = 'AIアプリを終了' }
     elseif ($value -match '^app_[0-9]+$') { $label = 'アプリに終了を依頼' }
     elseif ($info.Choices -and $info.Choices.Contains($value)) { $label = [string]$info.Choices[$value] }
     $message = "操作: 「$label」 ／ 画面: $($info.Stage)"
@@ -1070,7 +1072,7 @@ function Get-CaptureApplicationReview {
             }
             'AI' {
                 $title = "生成AI（$($app.Label)）を閉じる"
-                $instruction = "$($app.Label)のウィンドウを閉じてください．"
+                $instruction = "作業を保存してから「AIアプリを終了」を押してください．バックグラウンドで動作中の $($app.Label) も終了します．"
             }
             'Jupyter' {
                 $title = 'Jupyter を終了する'
@@ -1085,6 +1087,7 @@ function Get-CaptureApplicationReview {
             Instruction = $instruction
             Settings = ''
             ConfirmRadio = ''
+            AiProcesses = @(if ($app.Kind -eq 'AI') { $group.Group | ForEach-Object { $_.Process } })
             Windows = @($group.Group | Where-Object CanClose)
             Note = $note
         }
@@ -1114,7 +1117,8 @@ function Read-CaptureReview {
     $cards = @(for ($i = 0; $i -lt $Items.Count; $i++) {
         $item = $Items[$i]
         $action = ''
-        if ($item.Windows.Count -gt 0) { $action = "app_$i" }
+        if ($item.AiProcesses) { $action = "ai_$i" }
+        elseif ($item.Windows.Count -gt 0) { $action = "app_$i" }
         @{
             Title = $item.Title; Instruction = $item.Instruction; Note = $item.Note
             Settings = $item.Settings; ConfirmRadio = $item.ConfirmRadio; Action = $action
@@ -1127,7 +1131,26 @@ function Read-CaptureReview {
     $id = Start-CapturePrompt -Text "対応が必要な項目：$($cards.Count) 件" -Cards $cards -Choices $choices -Primary 'recheck'
     $reply = Receive-CapturePrompt -Id $id
     $message = ''
-    if ($reply.Value -match '^app_([0-9]+)$') {
+    if ($reply.Value -match '^ai_([0-9]+)$') {
+        $item = $Items[[int]$Matches[1]]
+        $targets = @($item.AiProcesses)
+        if ($targets.Count -gt 0) {
+            $name = $targets[0].ProcessName
+            if (Read-CaptureConfirmation -Text "$name を終了します．未保存の内容は失われる場合があります．" -Confirm '終了する' -Caution) {
+                $failed = $false
+                foreach ($target in $targets) {
+                    try {
+                        if ($target.HasExited) { continue }
+                        $target.Kill()
+                        if (-not $target.WaitForExit(1000)) { $failed = $true }
+                    } catch {
+                        if (-not $target.HasExited) { $failed = $true }
+                    }
+                }
+                if ($failed) { $message = "$name の終了を確認できませんでした．再確認しても残る場合は TA に知らせてください．" }
+            }
+        }
+    } elseif ($reply.Value -match '^app_([0-9]+)$') {
         $index = [int]$Matches[1]
         if (Request-StartupWindowClose -Windows $Items[$index].Windows) {
             $message = '保存の確認が出たら，アプリ側で保存して閉じてください．'

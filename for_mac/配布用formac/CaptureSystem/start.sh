@@ -15,6 +15,7 @@ STATUS_FILE="/tmp/CaptureSystem_status.json"
 CAPTURE_SCRIPT="$ROOT_DIR/bin/capture.sh"
 NETWORK_MONITOR_SCRIPT="$ROOT_DIR/bin/network_monitor.sh"
 STATUS_BAR_SCRIPT="$ROOT_DIR/bin/status_bar.sh"
+BLUETOOTH_STATE_SCRIPT="$ROOT_DIR/bin/bluetooth_state.sh"
 TODAY_STR=$(date +%Y_%m_%d)
 DESKTOP_DIR="$HOME/Desktop"
 DOWNLOADS_DIR="$HOME/Downloads"
@@ -62,6 +63,15 @@ test_internet_connectivity() {
     [ "$score" -ge 2 ]
 }
 
+get_bluetooth_state() {
+    if [ ! -f "$BLUETOOTH_STATE_SCRIPT" ]; then
+        printf 'Unknown\n'
+        return
+    fi
+
+    sh "$BLUETOOTH_STATE_SCRIPT"
+}
+
 # 二重起動チェック
 if [ -f "$PID_FILE" ]; then
     PID=$(cat "$PID_FILE")
@@ -75,14 +85,36 @@ rm -f "$MONITOR_PID_FILE"
 rm -f "$LOCK_SCREEN_PID_FILE"
 rm -f "$STATUS_BAR_PID_FILE"
 
-# 開始前のオフライン確認
+# 開始前のオフライン・Bluetooth 確認
+BLUETOOTH_MANUALLY_CONFIRMED=0
 while true; do
+    INTERNET_ON=0
     if test_internet_connectivity; then
-        osascript -e 'display dialog "【警告】インターネット接続が検出されました。\n\n試験を開始するには、PCを完全にオフラインにしてください。\nWi-Fiをオフにした後で「再確認」を押してください。" buttons {"中止", "再確認"} default button "再確認" cancel button "中止" with icon caution' >/dev/null 2>&1
+        INTERNET_ON=1
+    fi
+    BLUETOOTH_STATE=$(get_bluetooth_state)
+
+    if [ "$INTERNET_ON" -eq 1 ] || [ "$BLUETOOTH_STATE" = "On" ]; then
+        BLUETOOTH_MANUALLY_CONFIRMED=0
+        if [ "$INTERNET_ON" -eq 1 ] && [ "$BLUETOOTH_STATE" = "On" ]; then
+            PREFLIGHT_DETAIL="インターネット接続と Bluetooth ON を検出しました。\nWi-Fi と Bluetooth をオフにしてください。"
+        elif [ "$INTERNET_ON" -eq 1 ]; then
+            PREFLIGHT_DETAIL="インターネット接続を検出しました。\nWi-Fi をオフにしてください。"
+        else
+            PREFLIGHT_DETAIL="Bluetooth ON を検出しました。\nBluetooth をオフにしてください。"
+        fi
+
+        osascript -e "display dialog \"【警告】$PREFLIGHT_DETAIL\n\n設定を変更した後で「再確認」を押してください。\" buttons {\"中止\", \"再確認\"} default button \"再確認\" cancel button \"中止\" with icon caution" >/dev/null 2>&1
 
         if [ $? -ne 0 ]; then
             exit 0
         fi
+    elif [ "$BLUETOOTH_STATE" = "Unknown" ] && [ "$BLUETOOTH_MANUALLY_CONFIRMED" -eq 0 ]; then
+        osascript -e 'display dialog "【Bluetooth の確認】\nBluetooth の状態を自動取得できませんでした。\n\nシステム設定で Bluetooth がオフであることを確認してください。" buttons {"中止", "オフを確認した"} default button "オフを確認した" cancel button "中止" with icon caution' >/dev/null 2>&1
+        if [ $? -ne 0 ]; then
+            exit 0
+        fi
+        BLUETOOTH_MANUALLY_CONFIRMED=1
     else
         break
     fi
@@ -189,6 +221,7 @@ fi
 
 ID_FILE="$SAVE_DIR/student_id.txt"
 LOCK_FLAG="$SAVE_DIR/LOCK_ACTIVE.flag"
+BLUETOOTH_WARNING_FLAG="$SAVE_DIR/BLUETOOTH_WARNING.flag"
 ANSWER_DIR_NAME="${STUDENT_ID}_${TODAY_STR}"
 ANSWER_DIR_DESKTOP="$DESKTOP_DIR/$ANSWER_DIR_NAME"
 ANSWER_DIR_DOWNLOADS="$DOWNLOADS_DIR/$ANSWER_DIR_NAME"
@@ -216,6 +249,7 @@ if [ -f "$LOCK_FLAG" ]; then
         rm -f "$LOCK_FLAG"
     fi
 fi
+rm -f "$BLUETOOTH_WARNING_FLAG"
 
 chflags hidden "$SAVE_DIR"
 

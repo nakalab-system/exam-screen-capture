@@ -17,6 +17,7 @@ fi
 SAVE_DIR=$(cat "$SAVE_DIR_FILE")
 ID_FILE="$SAVE_DIR/student_id.txt"
 LOCK_FLAG="$SAVE_DIR/LOCK_ACTIVE.flag"
+BLUETOOTH_WARNING_FLAG="$SAVE_DIR/BLUETOOTH_WARNING.flag"
 
 if [ ! -d "$SAVE_DIR" ] || [ ! -f "$ID_FILE" ]; then
     exit 1
@@ -48,14 +49,21 @@ while true; do
         chflags uchg "$FILE_PATH"
         cp "$FILE_PATH" "$FREE_FILE_PATH"
         STATUS_MODE="normal"
-        if [ -f "$LOCK_FLAG" ]; then
+        STATUS_MESSAGE=""
+        if [ -f "$LOCK_FLAG" ] || [ -f "$BLUETOOTH_WARNING_FLAG" ]; then
             STATUS_MODE="warning"
+            if [ -f "$LOCK_FLAG" ]; then
+                STATUS_MESSAGE="TA を呼んでください"
+            else
+                STATUS_MESSAGE="Bluetooth をオフにしてください"
+            fi
         fi
-        printf '{"student_id":"%s","capture_count":%s,"current_time":"%s","mode":"%s"}\n' \
+        printf '{"student_id":"%s","capture_count":%s,"current_time":"%s","mode":"%s","message":"%s"}\n' \
           "$STUDENT_ID" \
           "$CAPTURE_COUNT" \
           "$(date +%H:%M)" \
-          "$STATUS_MODE" > "$STATUS_FILE"
+          "$STATUS_MODE" \
+          "$STATUS_MESSAGE" > "$STATUS_FILE"
     fi
     
     # 1〜59秒のランダムな間隔で待機 (macOS標準のjotコマンドを使用)

@@ -179,7 +179,7 @@ final class LockScreenController: NSObject, NSApplicationDelegate, NSWindowDeleg
         iconView.imageScaling = .scaleProportionallyUpOrDown
         contentView.addSubview(iconView)
 
-        let titleLabel = NSTextField(labelWithString: "【警告】インターネット接続を検知しました")
+        let titleLabel = NSTextField(labelWithString: "【警告】試験中の禁止状態を検出しました")
         titleLabel.frame = NSRect(x: 142, y: 520, width: 790, height: 42)
         titleLabel.font = .boldSystemFont(ofSize: 31)
         titleLabel.textColor = .systemYellow

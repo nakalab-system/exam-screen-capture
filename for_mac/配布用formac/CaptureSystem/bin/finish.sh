@@ -13,6 +13,7 @@ STATUS_BAR_PID_FILE="/tmp/CaptureSystem_status_bar.pid"
 SAVE_DIR_FILE="/tmp/CaptureSystem_save_dir.txt"
 ANSWER_DIR_FILE="/tmp/CaptureSystem_answer_dir.txt"
 STATUS_FILE="/tmp/CaptureSystem_status.json"
+BLUETOOTH_STATE_SCRIPT="$ROOT_DIR/bin/bluetooth_state.sh"
 DESKTOP_DIR="$HOME/Desktop"
 DOWNLOADS_DIR="$HOME/Downloads"
 TEMP_WORK_DIR=""
@@ -20,6 +21,15 @@ STAGE_PATH=""
 ZIP_PATH=""
 FINAL_PUBLISHED=0
 SAVE_DIR_VALIDATED=0
+
+get_bluetooth_state() {
+    if [ ! -f "$BLUETOOTH_STATE_SCRIPT" ]; then
+        printf 'Unknown\n'
+        return
+    fi
+
+    sh "$BLUETOOTH_STATE_SCRIPT"
+}
 
 cleanup_submission_files() {
     if [ -n "$STAGE_PATH" ]; then
@@ -96,8 +106,19 @@ SAVE_DIR_VALIDATED=1
 LOCK_FLAG="$SAVE_DIR/LOCK_ACTIVE.flag"
 
 if [ -f "$LOCK_FLAG" ]; then
-    osascript -e 'display dialog "【提出不可】\nインターネット接続の警告状態です。\nTAによる解除が完了するまで提出処理は実行できません。" buttons {"OK"} default button "OK" with icon stop' >/dev/null 2>&1
+    osascript -e 'display dialog "【提出不可】\n試験中の禁止状態を検出した警告状態です。\nTAによる解除が完了するまで提出処理は実行できません。" buttons {"OK"} default button "OK" with icon stop' >/dev/null 2>&1
     exit 1
+fi
+
+BLUETOOTH_STATE=$(get_bluetooth_state)
+if [ "$BLUETOOTH_STATE" = "On" ]; then
+    osascript -e 'display dialog "【提出不可】\nBluetooth がオンです。\nBluetooth をオフにしてから、もう一度 finish.sh を実行してください。" buttons {"OK"} default button "OK" with icon stop' >/dev/null 2>&1
+    exit 1
+elif [ "$BLUETOOTH_STATE" = "Unknown" ]; then
+    osascript -e 'display dialog "【Bluetooth の確認】\nBluetooth の状態を自動取得できませんでした。\n\nシステム設定で Bluetooth がオフであることを確認してください。" buttons {"中止", "オフを確認した"} default button "オフを確認した" cancel button "中止" with icon caution' >/dev/null 2>&1
+    if [ $? -ne 0 ]; then
+        exit 1
+    fi
 fi
 
 # 1. キャプチャプロセスの停止
@@ -136,7 +157,7 @@ fi
 
 # 停止処理中にネットワーク警告が発生していないか再確認する
 if [ -f "$LOCK_FLAG" ]; then
-    osascript -e 'display dialog "【提出不可】\n停止処理中にインターネット接続の警告状態を検出しました。\nTAによる解除が完了するまで提出処理は実行できません。" buttons {"OK"} default button "OK" with icon stop' >/dev/null 2>&1
+    osascript -e 'display dialog "【提出不可】\n停止処理中に試験中の禁止状態を検出しました。\nTAによる解除が完了するまで提出処理は実行できません。" buttons {"OK"} default button "OK" with icon stop' >/dev/null 2>&1
     exit 1
 fi
 
@@ -257,6 +278,7 @@ rm -f "$STATUS_BAR_PID_FILE"
 rm -f "$SAVE_DIR_FILE"
 rm -f "$ANSWER_DIR_FILE"
 rm -f "$STATUS_FILE"
+rm -f "$SAVE_DIR/BLUETOOTH_WARNING.flag"
 
 rm -rf "$SAVE_DIR"
 

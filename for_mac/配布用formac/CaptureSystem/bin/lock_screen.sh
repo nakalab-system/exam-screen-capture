@@ -131,7 +131,7 @@ while [ -f "$LOCK_FLAG" ]; do
         RESULT=$?
         SWIFT_PID=""
     else
-        INPUT_PASSWORD=$(osascript -e 'text returned of (display dialog "【警告】インターネット接続を検知しました。\n\nただちにTA（試験監督）を呼んでください。\nWi-Fiをオフにし、TA用USBを接続したうえで、TA用PINを入力してください。\n\n※ このMacでは簡易ロック画面で動作中です。" default answer "" with hidden answer buttons {"解除を実行"} default button "解除を実行" with icon stop)' 2>/dev/null)
+        INPUT_PASSWORD=$(osascript -e 'text returned of (display dialog "【警告】試験中の禁止状態を検出しました。\n\nただちにTA（試験監督）を呼んでください。\nWi-Fiをオフにし、TA用USBを接続したうえで、TA用PINを入力してください。\n\n※ このMacでは簡易ロック画面で動作中です。" default answer "" with hidden answer buttons {"解除を実行"} default button "解除を実行" with icon stop)' 2>/dev/null)
 
         if test_internet_connectivity; then
             osascript -e 'display dialog "【解除不可】\nWi-Fiをオフにしてから解除してください。" buttons {"OK"} default button "OK" with icon caution' >/dev/null 2>&1

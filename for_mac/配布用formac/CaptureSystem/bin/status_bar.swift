@@ -6,6 +6,7 @@ struct StatusPayload: Decodable {
     let capture_count: Int
     let current_time: String
     let mode: String
+    let message: String?
 }
 
 final class StatusBarView: NSView {
@@ -134,7 +135,8 @@ final class StatusBarController: NSObject, NSApplicationDelegate {
         }
 
         let nowText = timeFormatter.string(from: Date())
-        let displayText = "学籍番号: \(payload.student_id)    枚数: \(payload.capture_count)枚    時刻: \(nowText)"
+        let normalText = "学籍番号: \(payload.student_id)    枚数: \(payload.capture_count)枚    時刻: \(nowText)"
+        let displayText = payload.message.flatMap { $0.isEmpty ? nil : "⚠ \($0)" } ?? normalText
         statusView.displayText = displayText
         window.setFrame(calculateWindowFrame(for: displayText), display: true)
 
